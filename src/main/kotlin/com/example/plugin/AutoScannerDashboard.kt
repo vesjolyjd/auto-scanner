@@ -196,10 +196,11 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
     private val progressBar: JProgressBar
     private val queueLabel: JLabel
 
-    // Счетчики для агрегированного прогресса
-    private var totalMutationsAll = 0
-    private var completedMutationsAll = 0
-    private var activeUrls = 0
+    // Все поля ниже изменяются только в Swing EDT.
+    private val scanTotals = mutableMapOf<String, Int>()
+    private val scanCompleted = mutableMapOf<String, Int>()
+    private val scanUrls = mutableMapOf<String, String>()
+    private val activeProgressScans = mutableSetOf<String>()
 
     // Сортировщик таблицы: создаётся явно, чтобы избежать unchecked-каста table.rowSorter
     private val sorter = TableRowSorter(tableModel)
@@ -238,9 +239,20 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
     }
 
     // Элементы управления (фильтры и поиск)
-    private val searchField = JTextField()
-    private val typeFilter = JComboBox(arrayOf("All Types", "IDOR", "Nuclei", "Info Disclosure"))
+    private val searchField = JTextField(20)
+
+    private val typeFilter = JComboBox(
+        arrayOf(
+            "All Types",
+            "IDOR",
+            "IDOR Confirmed",
+            "IDOR Potential",
+            "Nuclei",
+            "Info Disclosure"
+        )
+    )
     private val severityFilter = JComboBox(arrayOf("All Severities", "CRITICAL", "HIGH", "MEDIUM", "LOW"))
+    private val nucleiStatusLabel = JLabel()
 
     // Элементы статистики
     private val totalCountLabel = JLabel("Total: 0")
@@ -282,7 +294,7 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
         // 1. Верхняя панель инструментов (Toolbar)
         // =========================================================================
         val toolBar = JToolBar().apply { isFloatable = false; border = BorderFactory.createEmptyBorder(5, 5, 5, 5) }
-        searchField.toolTipText = "Поиск по URL или деталям"; searchField.columns = 20
+        searchField.toolTipText = "Поиск по URL или деталям"
         toolBar.add(JLabel("  Search: ")); toolBar.add(searchField); toolBar.add(Box.createHorizontalStrut(10))
         toolBar.add(JLabel("Type: ")); toolBar.add(typeFilter); toolBar.add(Box.createHorizontalStrut(10))
         toolBar.add(JLabel("Severity: ")); toolBar.add(severityFilter); toolBar.add(Box.createHorizontalStrut(10))
@@ -299,6 +311,11 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
             }
         }
         toolBar.add(settingsBtn)
+        // Индикатор состояния внешнего инструмента
+        toolBar.add(Box.createHorizontalStrut(10))
+        toolBar.add(nucleiStatusLabel)
+
+        updateNucleiStatus(ScannerConfig.isNucleiAvailable)
 
         add(toolBar, BorderLayout.NORTH)
 
@@ -325,7 +342,7 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
             preferredSize = Dimension(300, 20)
         }
 
-        queueLabel = JLabel("В очереди: 0").apply {
+        queueLabel = JLabel("Активно: 0").apply {
             font = Font("SansSerif", Font.PLAIN, 11)
             foreground = Color(100, 100, 100)
             horizontalAlignment = SwingConstants.RIGHT
@@ -422,95 +439,193 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
     // =========================================================================
     // МЕТОДЫ ДЛЯ ОБНОВЛЕНИЯ СТАТУСА (потокобезопасные с защитой от переполнения)
     // =========================================================================
-
-    fun updateScanStatus(url: String, totalMutations: Int, currentQueueSize: Int) {
+    fun updateNucleiStatus(isAvailable: Boolean) {
         SwingUtilities.invokeLater {
-            activeUrls++
-            totalMutationsAll += totalMutations
 
-            if (activeUrls == 1) {
-                // Первый URL — показываем конкретный
-                statusLabel.text = "🔍 Анализ: ${url.take(50)}${if (url.length > 50) "..." else ""}"
-                progressBar.isIndeterminate = false
-                progressBar.maximum = totalMutationsAll
-                progressBar.value = 0
-                progressBar.string = "0 / $totalMutationsAll"
+            nucleiStatusLabel.text = if (isAvailable) {
+                "🟢 Nuclei: Active"
             } else {
-                // Несколько URL — показываем агрегированный
-                statusLabel.text = "🔍 Анализируется $activeUrls URL..."
-                progressBar.maximum = totalMutationsAll
-                // ЖЕСТКАЯ ЗАЩИТА: значение никогда не превысит maximum
-                progressBar.value = minOf(completedMutationsAll, totalMutationsAll)
-                progressBar.string = "${progressBar.value} / $totalMutationsAll"
+                "🔴 Nuclei: Disabled"
             }
 
-            queueLabel.text = "В очереди: $currentQueueSize"
-        }
-    }
-
-    fun updateScanProgress(completedMutations: Int) {
-        SwingUtilities.invokeLater {
-            // ЖЕСТКАЯ ЗАЩИТА: гарантируем, что значение не превысит maximum
-            val newValue = minOf(completedMutationsAll + completedMutations, totalMutationsAll)
-            progressBar.value = newValue
-            progressBar.string = "$newValue / $totalMutationsAll"
-        }
-    }
-
-    fun completeScanUrl(completedMutations: Int) {
-        SwingUtilities.invokeLater {
-            activeUrls--
-            completedMutationsAll += completedMutations
-
-            // ЖЕСТКАЯ ЗАЩИТА: предотвращаем отрицательные значения и переполнение из-за гонки потоков
-            activeUrls = maxOf(0, activeUrls)
-            completedMutationsAll = minOf(completedMutationsAll, totalMutationsAll)
-
-            if (activeUrls == 0) {
-                // Все известные мутации выполнены: фиксируем прогресс, но итоговый текст статуса
-                // выставляет монитор завершения (finalizeScanStatus) после достижения нуля активными сессиями.
-                // Это исключает преждевременное "Готово" при наложении параллельных скан-сессий.
-                progressBar.isIndeterminate = false
-                progressBar.value = progressBar.maximum
-                progressBar.string = "Завершено"
+            nucleiStatusLabel.toolTipText = if (isAvailable) {
+                "Nuclei успешно найден и готов к работе"
             } else {
-                // Ещё есть активные, обновляем строку
-                progressBar.string = "$completedMutationsAll / $totalMutationsAll"
+                "Nuclei не найден. Укажите путь в Настройки -> Внешние инструменты"
+            }
+
+            nucleiStatusLabel.font = Font("SansSerif", Font.PLAIN, 11)
+
+            nucleiStatusLabel.foreground = if (isAvailable) {
+                Color(0, 128, 0)
+            } else {
+                Color(200, 0, 0)
             }
         }
     }
 
-    /**
-     * Финализация текстовой метки статуса по завершении всех фоновых потоков сканирования.
-     * Вызывается из монитора-наблюдателя; обновление JLabel выполняется строго в UI-потоке.
-     */
+    private fun refreshAggregateProgress() {
+        val total = scanTotals.values.sum()
+        val completed = scanCompleted.values.sum()
+        val activeCount = activeProgressScans.size
+
+        if (total <= 0) {
+            progressBar.isIndeterminate = activeCount > 0
+            progressBar.minimum = 0
+            progressBar.maximum = 1
+            progressBar.value = 0
+            progressBar.string = if (activeCount > 0) {
+                "Подготовка..."
+            } else {
+                "Ожидание..."
+            }
+            return
+        }
+
+        progressBar.isIndeterminate = false
+        progressBar.minimum = 0
+        progressBar.maximum = total
+        progressBar.value = completed.coerceIn(0, total)
+        progressBar.string = "$completed / $total"
+
+        statusLabel.text = when {
+            activeCount > 1 ->
+                "🔍 Анализируется $activeCount URL..."
+
+            activeCount == 1 -> {
+                val scanId = activeProgressScans.first()
+                val url = scanUrls[scanId].orEmpty()
+                "🔍 Анализ: ${url.take(65)}${if (url.length > 65) "..." else ""}"
+            }
+
+            completed >= total ->
+                "Завершено: проверено $total мутаций"
+
+            else ->
+                "Остановлено: $completed / $total мутаций"
+        }
+    }
+
+    fun updateScanStatus(
+        scanId: String,
+        url: String,
+        totalMutations: Int,
+        currentQueueSize: Int
+    ) {
+        SwingUtilities.invokeLater {
+            queueLabel.text = "Активно: $currentQueueSize"
+
+            if (totalMutations <= 0) {
+                return@invokeLater
+            }
+
+            scanTotals[scanId] = totalMutations
+            scanCompleted[scanId] = 0
+            scanUrls[scanId] = url
+            activeProgressScans.add(scanId)
+
+            refreshAggregateProgress()
+        }
+    }
+
+    fun updateScanProgress(scanId: String, completedMutations: Int) {
+        SwingUtilities.invokeLater {
+            val total = scanTotals[scanId] ?: return@invokeLater
+
+            scanCompleted[scanId] = completedMutations.coerceIn(0, total)
+
+            refreshAggregateProgress()
+        }
+    }
+
+    fun completeScanUrl(scanId: String) {
+        SwingUtilities.invokeLater {
+            if (scanId !in scanTotals) {
+                return@invokeLater
+            }
+
+            activeProgressScans.remove(scanId)
+            refreshAggregateProgress()
+        }
+    }
+
     fun finalizeScanStatus(processedCount: Int) {
         SwingUtilities.invokeLater {
-            statusLabel.text = "Завершено: обработано $processedCount URL"
-            // Сброс счетчиков только после полной остановки всех сессий
-            totalMutationsAll = 0
-            completedMutationsAll = 0
-            activeUrls = 0
+            if (activeProgressScans.isNotEmpty()) {
+                return@invokeLater
+            }
+
+            val total = scanTotals.values.sum()
+            val completed = scanCompleted.values.sum()
+
+            queueLabel.text = "Активно: 0"
+            progressBar.isIndeterminate = false
+
+            if (total == 0) {
+                progressBar.minimum = 0
+                progressBar.maximum = 1
+                progressBar.value = 0
+                progressBar.string = "Нет мутаций"
+
+                statusLabel.text =
+                    "Завершено: зарегистрировано $processedCount запросов; безопасных мутаций нет"
+                return@invokeLater
+            }
+
+            progressBar.minimum = 0
+            progressBar.maximum = total
+            progressBar.value = completed.coerceIn(0, total)
+            progressBar.string = "$completed / $total мутаций"
+
+            statusLabel.text = if (completed == total) {
+                "Завершено: зарегистрировано $processedCount запросов; выполнено $completed IDOR-мутаций"
+            } else {
+                "Анализ завершён не полностью: выполнено $completed из $total мутаций"
+            }
         }
     }
 
     fun clearScanStatus() {
         SwingUtilities.invokeLater {
             statusLabel.text = "🟢 Статус: Ожидание трафика..."
+            queueLabel.text = "Активно: 0"
+
             progressBar.value = 0
+            progressBar.maximum = 1
             progressBar.string = "Ожидание..."
             progressBar.isIndeterminate = false
 
-            // Полный сброс счетчиков
-            totalMutationsAll = 0
-            completedMutationsAll = 0
-            activeUrls = 0
+            scanTotals.clear()
+            scanCompleted.clear()
+            scanUrls.clear()
+            activeProgressScans.clear()
         }
     }
 
     fun updateQueueSize(size: Int) {
         SwingUtilities.invokeLater {
-            queueLabel.text = "В очереди: $size"
+            queueLabel.text = "Активно: $size"
+
+            if (size > 0 && activeProgressScans.isEmpty()) {
+                statusLabel.text = "Обработка запросов..."
+                progressBar.isIndeterminate = true
+                progressBar.string = "Подготовка..."
+                return@invokeLater
+            }
+
+            if (size == 0 && activeProgressScans.isEmpty()) {
+                progressBar.isIndeterminate = false
+
+                if (scanTotals.isNotEmpty()) {
+                    refreshAggregateProgress()
+                } else {
+                    statusLabel.text = "🟢 Статус: Ожидание трафика..."
+                    progressBar.minimum = 0
+                    progressBar.maximum = 1
+                    progressBar.value = 0
+                    progressBar.string = "Ожидание..."
+                }
+            }
         }
     }
 
@@ -526,7 +641,21 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
         val filters = mutableListOf<RowFilter<FindingsTableModel, Int>>()
 
         if (searchText.isNotEmpty()) filters.add(RowFilter.regexFilter("(?i)$searchText", 3, 4)) // Поиск по URL (3) и Details (4)
-        if (selectedType != "All Types") filters.add(RowFilter.regexFilter("^$selectedType\$", 1))
+        if (selectedType == "IDOR") {
+            filters.add(
+                RowFilter.regexFilter(
+                    "^IDOR(?: Confirmed| Potential)?$",
+                    1
+                )
+            )
+        } else if (selectedType != "All Types") {
+            filters.add(
+                RowFilter.regexFilter(
+                    "^$selectedType\\$",
+                    1
+                )
+            )
+        }
         if (selectedSeverity != "All Severities") filters.add(RowFilter.regexFilter("(?i)$selectedSeverity", 2))
 
         sorter.rowFilter = if (filters.isEmpty()) null else RowFilter.andFilter(filters)
@@ -636,6 +765,11 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
     // Публичный метод для добавления новой находки из фонового потока (безопасно для Swing через invokeLater)
     fun addFinding(newFinding: VulnerabilityFinding) {
         SwingUtilities.invokeLater {
+            val safeFinding = newFinding.copy(
+                successfulVectors = newFinding.successfulVectors
+                    .distinct()
+                    .take(3)
+            )
             // Нормализуем URL, убирая query-параметры для лучшего поиска дубликатов
             val baseUrl = newFinding.url.substringBefore("?")
 
@@ -652,13 +786,49 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
                 } else {
                     "${existing.details}\n• ${newFinding.details}"
                 }
-                val mergedFinding = existing.copy(details = mergedDetails, request = newFinding.request)
+                val severityRank = mapOf(
+                    "CRITICAL" to 4,
+                    "HIGH" to 3,
+                    "MEDIUM" to 2,
+                    "LOW" to 1,
+                    "INFO" to 0
+                )
+
+                val existingRank = severityRank[existing.severity.uppercase()] ?: 0
+                val incomingRank = severityRank[safeFinding.severity.uppercase()] ?: 0
+                val incomingIsStronger = incomingRank > existingRank
+
+                val mergedFinding = existing.copy(
+                    severity = if (incomingIsStronger) {
+                        safeFinding.severity
+                    } else {
+                        existing.severity
+                    },
+                    details = mergedDetails,
+                    request = safeFinding.request,
+                    statusCode = if (incomingIsStronger) {
+                        safeFinding.statusCode
+                    } else {
+                        existing.statusCode
+                    },
+                    responseDiff = listOfNotNull(
+                        existing.responseDiff,
+                        safeFinding.responseDiff
+                    ).maxOrNull(),
+                    victimIdReflected =
+                        existing.victimIdReflected || safeFinding.victimIdReflected,
+                    sensitiveDataFound =
+                        existing.sensitiveDataFound || safeFinding.sensitiveDataFound,
+                    successfulVectors = (
+                            existing.successfulVectors + safeFinding.successfulVectors
+                            ).distinct().take(3)
+                )
 
                 findingsList[existingIndex] = mergedFinding
                 tableModel.fireTableRowsUpdated(existingIndex, existingIndex)
             } else {
                 // Если нет, добавляем новую запись
-                findingsList.add(newFinding)
+                findingsList.add(safeFinding)
                 tableModel.fireTableRowsInserted(findingsList.size - 1, findingsList.size - 1)
             }
             updateStats()

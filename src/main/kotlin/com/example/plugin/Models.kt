@@ -2,39 +2,70 @@ package com.example.plugin
 
 import burp.api.montoya.http.message.requests.HttpRequest
 
+data class TestAuthProfile(
+    val id: String,
+    val displayName: String,
+    val cookie: String = "",
+    val authorization: String = "",
+    val identityMarkers: Set<String> = emptySet(),
+    val origin: String = "",
+    val sessionFingerprint: String = ""
+) {
+    val isConfigured: Boolean
+        get() = cookie.isNotBlank() || authorization.isNotBlank()
+
+    override fun toString(): String =
+        "TestAuthProfile(" +
+                "id=$id, " +
+                "displayName=$displayName, " +
+                "cookieConfigured=${cookie.isNotBlank()}, " +
+                "authorizationConfigured=${authorization.isNotBlank()}, " +
+                "identityMarkerCount=${identityMarkers.size})"
+}
+
+data class ProfileResourceSnapshot(
+    val profileId: String,
+    val profileName: String,
+    val url: String,
+    val statusCode: Int,
+    val contentType: String?,
+    val ownershipFields: Map<String, String>,
+    val resourceIdentifiers: Map<String, String>,
+    val sensitiveFields: Map<String, String>,
+    val request: HttpRequest
+)
+
 /**
- * Модель данных для хранения перехваченного HTTP-запроса и извлеченных из него параметров.
- * Используется как основа для генерации мутированных запросов при поиске IDOR.
+ * Модель перехваченного HTTP-запроса и извлечённых параметров.
  */
 data class TrackedRequest(
     val url: String,
     val method: String,
-    val originalRequest: HttpRequest, // Исходный "чистый" запрос для отправки в Repeater
-    val pathParams: List<String> = emptyList(), // Извлеченные числовые ID из пути (напр., /users/5)
-    val queryParams: Map<String, String> = emptyMap(), // Параметры строки запроса (напр., ?id=5)
-    val jsonBodyFields: Map<String, Any?> = emptyMap() // Потенциальные идентификаторы в теле JSON-запроса
+    val originalRequest: HttpRequest,
+    val pathParams: List<String> = emptyList(),
+    val queryParams: Map<String, String> = emptyMap(),
+    val jsonBodyFields: Map<String, Any?> = emptyMap()
 )
 
 /**
- * Модель данных для представления найденной уязвимости в графическом интерфейсе (Dashboard).
+ * Модель найденной уязвимости для Dashboard.
  */
 data class VulnerabilityFinding(
     val url: String,
-    val type: String, // Тип обнаруженной проблемы: "IDOR" или "Nuclei"
-    val severity: String, // Уровень критичности: CRITICAL, HIGH, MEDIUM, LOW
-    val details: String, // Структурированный отчёт: вердикт, метрики, успешные векторы
-    val request: HttpRequest, // Ссылка на запрос для быстрой отправки в Burp Repeater
-    val timestamp: Long = System.currentTimeMillis(), // Время обнаружения для сортировки и отображения
-    val successfulVectors: List<String> = emptyList(), // Векторы мутаций с положительным вердиктом (в отчёт попадает не более 3-х)
-    val statusCode: Int = 0, // HTTP-код ответа, зафиксированный при подтверждении находки
-    val responseDiff: Double? = null, // Процент РАЗЛИЧИЯ baseline и мутированного ответа (null — метрика неприменима)
-    val victimIdReflected: Boolean = false, // Признак рефлексии идентификатора жертвы в теле ответа
-    val sensitiveDataFound: Boolean = false // Признак наличия чувствительных полей в теле ответа
+    val type: String,
+    val severity: String,
+    val details: String,
+    val request: HttpRequest,
+    val timestamp: Long = System.currentTimeMillis(),
+    val successfulVectors: List<String> = emptyList(),
+    val statusCode: Int = 0,
+    val responseDiff: Double? = null,
+    val victimIdReflected: Boolean = false,
+    val sensitiveDataFound: Boolean = false
 )
 
 /**
- * Запись полного аудита одной мутации. Формируется только при включённом режиме
- * подробного экспорта; сериализуется в отдельный файл, не раздувая основной отчёт.
+ * Запись аудита одной мутации.
  */
 data class AuditStep(
     val url: String,

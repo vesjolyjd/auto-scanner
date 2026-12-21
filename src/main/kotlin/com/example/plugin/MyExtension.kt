@@ -10,252 +10,1196 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
-// Результат проверки ответа сервера на наличие утечек
 enum class ResponseCheckResult {
-    SAFE,           // Нормальный ответ, нет признаков ошибок
-    ERROR_GENERIC,  // Стандартная ошибка (401, 403, 404), не содержит полезных данных
-    INFO_LEAK       // Ошибка с утечкой данных (Stack trace, SQL error, внутренние пути)
+    SAFE,
+    ERROR_GENERIC,
+    INFO_LEAK
 }
 
-// =========================================================================
-// УРОВНИ ВЕРДИКТА IDOR: иерархия результатов анализа мутаций
-// sealed class гарантирует исчерпывающий match при обработке результата
-// =========================================================================
-sealed class IdorVerdict(val severity: String, val label: String) {
-    object CriticalModification : IdorVerdict("Critical", "CRITICAL: Data Modification")
-    object HighExposure : IdorVerdict("High", "HIGH: Data Exposure")
-    object MediumPotential : IdorVerdict("Medium", "MEDIUM: Potential Exposure")
-    object SafeDenied : IdorVerdict("Info", "SAFE: Access Denied")
-    object FalsePositive : IdorVerdict("Low", "LOW: False Positive / No Impact")
+sealed class IdorVerdict(
+    val severity: String,
+    val label: String
+) {
+    object CriticalModification :
+        IdorVerdict("Critical", "CRITICAL: Data Modification")
+
+    object HighExposure :
+        IdorVerdict("High", "HIGH: Data Exposure")
+
+    object MediumPotential :
+        IdorVerdict("Medium", "MEDIUM: Potential Exposure")
+
+    object SafeDenied :
+        IdorVerdict("Info", "SAFE: Access Denied")
+
+    object FalsePositive :
+        IdorVerdict("Low", "LOW: False Positive / No Impact")
 }
 
-// Результат анализа одной мутации: вердикт + метрики для detailsMessage
 data class IdorAnalysisResult(
     val verdict: IdorVerdict,
     val statusCode: Int,
     val containsVictimId: Boolean,
     val containsSensitiveData: Boolean,
-    val similarityPercentage: Double, // Процент РАЗЛИЧИЯ тел ответов (0.0 == идентичны)
-    val detailsMessage: String        // Готовый многострочный текст для колонки Details
+    val similarityPercentage: Double,
+    val detailsMessage: String
 ) {
     companion object {
-        // Порог семантической идентичности: различие ответов не выше 1% трактуется как "ответы совпадают"
         const val IDENTICAL_SIMILARITY_THRESHOLD_PERCENT = 99.0
     }
 
-    // Признак того, что baseline и мутированный ответ практически не различаются
-    val isResponseIdentical: Boolean get() = similarityPercentage <= 100.0 - IDENTICAL_SIMILARITY_THRESHOLD_PERCENT
+    val isResponseIdentical: Boolean
+        get() = similarityPercentage <=
+                100.0 - IDENTICAL_SIMILARITY_THRESHOLD_PERCENT
 }
 
 class MyExtension : BurpExtension {
 
-    // Fail-fast флаг: ошибка запуска внешнего инструмента выводится однократно за сессию,
-    // чтобы отсутствие бинарника в PATH не генерировало дубликаты на каждый запрос.
-    // Сбрасывается при сохранении настроек — пользователю даётся шанс проверить исправление пути без перезагрузки Burp
     @Volatile
     private var nucleiUnavailableLogged = false
 
-    // Повторная инициализация оркестрации после изменения пути к внешнему инструменту
-    fun resetExternalToolsState() {
-        nucleiUnavailableLogged = false
-    }
+    private var extensionApi: MontoyaApi? = null
 
-    // Снимок полного аудита для экспорта: копирует потокобезопасный буфер в обычный список для сериализации Jackson
-    fun auditSnapshot(): List<AuditStep> = auditLog.toList()
+    @Volatile
+    private var nucleiPreflightGeneration = 0
+
+    private lateinit var dashboard: AutoScannerDashboardPanel
+
+    private val trackedRequests =
+        CopyOnWriteArrayList<TrackedRequest>()
+
+    private val trackedRequestKeys =
+        ConcurrentHashMap.newKeySet<String>()
+
+    private val loggedInfoLeaks =
+        ConcurrentHashMap.newKeySet<String>()
+
+    private val allVectorsByFinding =
+        ConcurrentHashMap<String, List<String>>()
+
+    private val auditLog =
+        CopyOnWriteArrayList<AuditStep>()
+
+    private val activeSessions =
+        ConcurrentHashMap<String, CountDownLatch>()
+
+    private val activeScanCount =
+        AtomicInteger(0)
+
+    private val idorExecutor =
+        ThreadPoolExecutor(
+            2,
+            2,
+            0L,
+            TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue<Runnable>(40),
+            java.util.concurrent.ThreadFactory { task: Runnable ->
+                val worker = Thread(task, "idor-worker")
+                worker.setDaemon(true)
+                worker
+            },
+            ThreadPoolExecutor.AbortPolicy()
+        )
+
+    // Состояние автоматического сбора авторизованных сессий.
+    private val profileCaptureLock = Any()
+
+    private val profileCaptureLimitLogged =
+        ConcurrentHashMap.newKeySet<String>()
+
+    // Ограниченная очередь Nuclei: только один процесс одновременно.
+    private val nucleiScanKeys =
+        ConcurrentHashMap.newKeySet<String>()
+
+    private val nucleiExecutor =
+        ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue<Runnable>(20),
+            java.util.concurrent.ThreadFactory { task: Runnable ->
+                val worker = Thread(task, "nuclei-worker")
+                worker.setDaemon(true)
+                worker
+            },
+            ThreadPoolExecutor.AbortPolicy()
+        )
+
+    private val strictInfoLeakPatterns = listOf(
+        Regex(
+            """(?is)\b[\w.$]*(?:Exception|Error)(?::[^\r\n]*)?(?:\r?\n\s+at\s+[\w.$]+\([^)\r\n]+:\d+\)){1,}"""
+        ),
+
+        Regex(
+            """(?is)Traceback \(most recent call last\):(?:\r?\n\s+File "[^"]+", line \d+(?:, in [^\r\n]+)?)+"""
+        ),
+
+        Regex(
+            """(?i)\bjava\.lang\.[A-Za-z_$][\w$]*(?:Exception|Error)\b"""
+        ),
+
+        Regex(
+            """(?i)\b(?:PDOException|SQLException|SQLSyntaxErrorException)\b|\bSQLSTATE\[[0-9A-Z]{5}\]"""
+        ),
+
+        Regex(
+            """(?im)\b(?:Fatal error|Parse error|Warning|Notice):[^\r\n]{1,300}\bin\s+\S+\s+on line\s+\d+\b"""
+        ),
+
+        Regex(
+            """(?im)\b(?:Undefined index|Undefined variable)\b[^\r\n]{0,200}\bin\s+\S+\s+on line\s+\d+\b"""
+        ),
+
+        Regex(
+            """(?im)\bFailed to open stream\b[^\r\n]{0,200}\bin\s+\S+\s+on line\s+\d+\b"""
+        ),
+
+        Regex(
+            """(?i)(?:[A-Z]:\\(?:[^\\\r\n]+\\)*[^\\\r\n]+|/(?:var/www|usr/local|home)/[^\s"'<>]+)"""
+        )
+    )
+
+    private val identifierFieldNames = setOf(
+        "id", "userid", "uid", "ownerid",
+        "customerid", "accountid", "profileid",
+        "tenantid", "orgid", "companyid",
+        "employeeid", "createdbyid",
+        "orderid", "basketid", "uuid"
+    )
+
+    private val identifierFieldAliases = setOf(
+        "account", "order", "basket", "profile",
+        "customer", "tenant", "org", "company",
+        "organization", "employee", "cart",
+        "address", "card"
+    )
+
+    private val sensitiveOwnershipContexts = setOf(
+        "user",
+        "owner",
+        "account",
+        "profile",
+        "customer",
+        "member",
+        "tenant",
+        "organization",
+        "employee"
+    )
+
+    private data class ScopedPathIdentifier(
+        val segmentIndex: Int,
+        val resourceSegment: String,
+        val value: String
+    )
 
     companion object {
-        // Порог значимого различия тел ответов: > 15% правок Левенштейна = ответ изменён
         const val DIFF_THRESHOLD_PERCENT = 15.0
 
-        // Геттер активного экземпляра: позволяет диалогу настроек сбросить fail-fast флаг без передачи ссылки через конструктор
-        val currentInstance: MyExtension? get() = INSTANCE
+        val currentInstance: MyExtension?
+            get() = INSTANCE
 
         @Volatile
         private var INSTANCE: MyExtension? = null
     }
 
-    // Потокобезопасный список для хранения уникальных перехваченных запросов
-    private val trackedRequests = CopyOnWriteArrayList<TrackedRequest>()
-    private lateinit var dashboard: AutoScannerDashboardPanel
-
-    // Множество для предотвращения спама одинаковых сообщений об утечках в консоль
-    private val loggedInfoLeaks = mutableSetOf<String>()
-
-    // Полные тексты всех успешных векторов по URL находки.
-    // Хранятся вне UI-модели, чтобы не раздувать таблицу; используются только при подробном экспорте.
-    private val allVectorsByFinding = ConcurrentHashMap<String, List<String>>()
-
-    // Буфер полного аудита: каждая проверенная мутация (включая отклонённые вердикты).
-    // Потокобезопасная коллекция: фоновые потоки сканера пишут в буфер параллельно с чтением при экспорте.
-    private val auditLog = CopyOnWriteArrayList<AuditStep>()
-
-    // Активные скан-сессии (URL -> latch) для корректного определения момента полного завершения
-    private val activeSessions = ConcurrentHashMap<String, CountDownLatch>()
+    // ================================================================
+    // ИНИЦИАЛИЗАЦИЯ
+    // ================================================================
 
     override fun initialize(api: MontoyaApi) {
-        // Регистрация экземпляра для обратных вызовов из UI (например, сброс fail-fast флага после сохранения настроек)
         INSTANCE = this
+        extensionApi = api
 
-        // Инициализация имени плагина и приветственных логов
+        ScannerConfig.isNucleiAvailable = false
+
         api.extension().setName("Burp AutoScanner Pro")
+
         api.logging().logToOutput("========================================")
         api.logging().logToOutput("[+] Burp AutoScanner Pro загружен!")
-        api.logging().logToOutput("[+] Режим: Async + Safe JSON Mutation + Nuclei Orchestration + UI Dashboard")
+        api.logging().logToOutput(
+            "[+] Режим: Async + Safe JSON Mutation + Nuclei Orchestration + UI Dashboard"
+        )
         api.logging().logToOutput("========================================")
 
-        // Регистрация кастомной вкладки графического интерфейса
         dashboard = AutoScannerDashboardPanel(api)
-        api.userInterface().registerSuiteTab("AutoScanner Dashboard", dashboard)
 
-        // Монитор завершения сканирования: фоновый поток дожидается окончания всех активных сессий
-        // и только затем переводит статус-бар в состояние "Завершено" (см. awaitAllScansAndFinalize)
-        thread(start = true, isDaemon = true) { awaitAllScansAndFinalize(api) }
+        api.userInterface().registerSuiteTab(
+            "AutoScanner Dashboard",
+            dashboard
+        )
 
-        // Регистрация обработчика HTTP-трафика
+        startNucleiPreflight(api)
+
+        thread(
+            name = "scan-finalizer",
+            start = true,
+            isDaemon = true
+        ) {
+            awaitAllScansAndFinalize(api)
+        }
+
         api.http().registerHttpHandler(object : HttpHandler {
-            override fun handleHttpRequestToBeSent(requestToBeSent: HttpRequestToBeSent): RequestToBeSentAction {
-                // Фильтр 1: Обрабатываем только трафик из браузера (Proxy), игнорируя внутренние запросы Burp
-                if (requestToBeSent.toolSource().isFromTool(ToolType.PROXY)) {
-                    val cookieHeader = requestToBeSent.headerValue("Cookie")
+
+            override fun handleHttpRequestToBeSent(
+                requestToBeSent: HttpRequestToBeSent
+            ): RequestToBeSentAction {
+
+                if (
+                    requestToBeSent.toolSource()
+                        .isFromTool(ToolType.PROXY)
+                ) {
                     val url = requestToBeSent.url()
 
-                    if (cookieHeader != null) {
-                        // Фильтр 2: Проверка наличия маркеров аутентификации
-                        val isAuthRequest = ScannerConfig.authMarkers.any { marker ->
-                            cookieHeader.contains(marker, ignoreCase = true)
+                    if (isRealtimeTransportUrl(url)) {
+                        return RequestToBeSentAction.continueWith(
+                            requestToBeSent
+                        )
+                    }
+
+                    val cookieHeader =
+                        requestToBeSent.headerValue("Cookie")
+
+                    val authorizationHeader =
+                        requestToBeSent.headerValue("Authorization")
+
+                    val method =
+                        requestToBeSent.method().uppercase()
+
+                    val resourcePath =
+                        url.substringBefore("?").substringBefore("#")
+
+                    if (
+                        ScannerConfig.ignoredExtensions.any { extension ->
+                            resourcePath.endsWith(
+                                extension,
+                                ignoreCase = true
+                            )
                         }
+                    ) {
+                        return RequestToBeSentAction.continueWith(
+                            requestToBeSent
+                        )
+                    }
 
-                        // Фильтр 3: Allowlist (белый список) целевых API-эндпоинтов
-                        val isTargetApi = url.contains("/api/") || url.contains("/rest/") ||
-                                url.contains("/profile") || url.contains("/basket") ||
-                                url.contains("/ftp/") || url.contains("/admin")
+                    val hasAuthentication =
+                        !cookieHeader.isNullOrBlank() ||
+                                !authorizationHeader.isNullOrBlank()
 
-                        // Фильтр 4: Игнорирование артефактов фронтенда (NaN, undefined)
-                        if (isAuthRequest && isTargetApi && !url.contains("/NaN") && !url.contains("/undefined")) {
+                    // Сначала собираем сессию. Это выполняется и для
+                    // авторизованных запросов, которые не являются IDOR-кандидатами.
+                    val capturedProfile = if (hasAuthentication) {
+                        captureAuthenticatedProfile(
+                            requestToBeSent,
+                            api
+                        )
+                    } else {
+                        null
+                    }
 
-                            // Парсинг и извлечение потенциальных векторов для мутации
-                            val tracked = TrackedRequest(
-                                url = url,
-                                method = requestToBeSent.method(),
-                                originalRequest = requestToBeSent,
-                                pathParams = extractPathParams(url),
-                                queryParams = extractQueryParams(url),
-                                jsonBodyFields = extractJsonBodyFields(requestToBeSent.bodyToString())
+                    val hasPotentialIdentifiers =
+                        extractPathParams(url).isNotEmpty() ||
+                                extractQueryParams(url).isNotEmpty() ||
+                                extractJsonBodyFields(
+                                    requestToBeSent.bodyToString()
+                                ).isNotEmpty()
+
+                    val isRelevantMethod = method in setOf(
+                        "GET", "POST", "PUT", "PATCH", "DELETE"
+                    )
+
+                    if (
+                        hasAuthentication &&
+                        hasPotentialIdentifiers &&
+                        isRelevantMethod &&
+                        !url.contains("/NaN") &&
+                        !url.contains("/undefined")
+                    ) {
+                        val tracked = TrackedRequest(
+                            url = url,
+                            method = method,
+                            originalRequest = requestToBeSent,
+                            pathParams = extractPathParams(url),
+                            queryParams = extractQueryParams(url),
+                            jsonBodyFields = extractJsonBodyFields(
+                                requestToBeSent.bodyToString()
+                            )
+                        )
+
+                        // Ключ включает отпечаток сессии. Один и тот же URL
+                        // под разными аккаунтами должен обрабатываться повторно.
+                        val sessionFingerprint =
+                            capturedProfile?.sessionFingerprint.orEmpty()
+
+                        val requestKey =
+                            "${tracked.method} ${tracked.url}#$sessionFingerprint"
+
+                        if (trackedRequestKeys.add(requestKey)) {
+                            trackedRequests.add(tracked)
+
+                            api.logging().logToOutput(
+                                "[INFO] Целевой запрос сохранен: " +
+                                        "${tracked.method} ${tracked.url}"
                             )
 
-                            // Проверка на дубликаты, чтобы не анализировать один и тот же запрос дважды
-                            if (trackedRequests.none { it.url == tracked.url && it.method == tracked.method }) {
-                                trackedRequests.add(tracked)
-                                api.logging().logToOutput("[INFO] Целевой запрос сохранен: ${tracked.method} ${tracked.url}")
+                            val sessionKey =
+                                "${tracked.method} ${tracked.url}#${System.nanoTime()}"
 
-                                // Обновляем счетчик очереди в UI
-                                dashboard.updateQueueSize(trackedRequests.size)
+                            val latch = CountDownLatch(1)
+                            activeSessions[sessionKey] = latch
 
-                                // Асинхронный запуск анализа в фоновом потоке (Daemon), чтобы не блокировать UI Burp
-                                // Сессия регистрируется до старта потока, чтобы финальный мониторинг
-                                // не увидел ноль активных сессий между созданием потока и его запуском
-                                val latch = CountDownLatch(1)
-                                activeSessions[tracked.url] = latch
-                                thread(start = true, isDaemon = true) {
+                            val currentActiveCount =
+                                activeScanCount.incrementAndGet()
+
+                            dashboard.updateQueueSize(currentActiveCount)
+
+                            try {
+                                idorExecutor.execute {
                                     try {
                                         testIdorAdvanced(api, tracked)
                                     } finally {
-                                        // Уменьшаем счетчик очереди после завершения анализа
-                                        dashboard.updateQueueSize(trackedRequests.size - 1)
+                                        activeSessions.remove(sessionKey)
+
+                                        val remaining =
+                                            activeScanCount.decrementAndGet()
+                                                .coerceAtLeast(0)
+
+                                        dashboard.updateQueueSize(remaining)
                                         latch.countDown()
-                                        activeSessions.remove(tracked.url)
                                     }
                                 }
+                            } catch (e: RejectedExecutionException) {
+                                activeSessions.remove(sessionKey)
+
+                                val remaining =
+                                    activeScanCount.decrementAndGet()
+                                        .coerceAtLeast(0)
+
+                                dashboard.updateQueueSize(remaining)
+                                latch.countDown()
+
+                                api.logging().logToOutput(
+                                    "[INFO] Очередь IDOR заполнена. " +
+                                            "Запрос пропущен: ${tracked.url}"
+                                )
                             }
                         }
                     }
                 }
-                // Пропускаем запрос дальше без изменений
-                return RequestToBeSentAction.continueWith(requestToBeSent)
+
+                return RequestToBeSentAction.continueWith(
+                    requestToBeSent
+                )
             }
 
-            override fun handleHttpResponseReceived(responseReceived: HttpResponseReceived): ResponseReceivedAction =
-                ResponseReceivedAction.continueWith(responseReceived)
+            override fun handleHttpResponseReceived(
+                responseReceived: HttpResponseReceived
+            ): ResponseReceivedAction {
+
+                if (
+                    responseReceived.toolSource()
+                        .isFromTool(ToolType.PROXY)
+                ) {
+                    val request =
+                        responseReceived.initiatingRequest()
+
+                    if (
+                        !isRealtimeTransportUrl(request.url()) &&
+                        responseReceived.statusCode().toInt() in 200..299
+                    ) {
+                        updateCapturedProfileIdentity(
+                            request,
+                            responseReceived.bodyToString(),
+                            api
+                        )
+                    }
+                }
+
+                return ResponseReceivedAction.continueWith(
+                    responseReceived
+                )
+            }
         })
     }
 
-    // =========================================================================
-    // СИНХРОНИЗАЦИЯ СОСТОЯНИЯ UI: финализация статуса после завершения всех потоков сканирования
-    // Текст "Завершено" выставляется только когда счётчик активных сессий достигает нуля,
-    // что исключает преждевременное появление статуса между запуском и окончанием фоновых задач.
-    // =========================================================================
-    private fun awaitAllScansAndFinalize(api: MontoyaApi) {
-        try {
-            var idleRounds = 0 // Счётчик пустых проверок подряд: защита от "мёртвого" ожидания при старте
-            while (true) {
-                val pending = activeSessions.values.toList()
-                if (pending.isEmpty()) {
-                    if (trackedRequests.isNotEmpty() && ++idleRounds >= 2) {
-                        // Все известные сессии завершены, новых перехватов нет: фиксируем итог в UI-потоке
-                        dashboard.finalizeScanStatus(trackedRequests.size)
-                        return
-                    }
-                    Thread.sleep(200)
-                    continue
+    // ================================================================
+    // NUCLEI PREFLIGHT
+    // ================================================================
+
+    fun resetExternalToolsState() {
+        nucleiUnavailableLogged = false
+        extensionApi?.let(::startNucleiPreflight)
+    }
+
+    private fun startNucleiPreflight(api: MontoyaApi) {
+        val generation = ++nucleiPreflightGeneration
+
+        ScannerConfig.isNucleiAvailable = false
+        dashboard.updateNucleiStatus(false)
+
+        thread(
+            name = "nuclei-preflight",
+            start = true,
+            isDaemon = true
+        ) {
+            val nucleiPath =
+                ScannerConfig.nucleiExecutablePath.ifBlank {
+                    "/usr/bin/nuclei"
                 }
-                idleRounds = 0
-                // Ожидаем окончания текущих сессий; новый URL может появиться во время ожидания —
-                // тогда цикл повторяет проверку и ждёт уже расширенный набор latch-ей
-                pending.forEach { it.await(500, TimeUnit.MILLISECONDS) }
+
+            var failureMessage: String? = null
+
+            val available = try {
+                val process = ProcessBuilder(
+                    nucleiPath,
+                    "-version"
+                )
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start()
+
+                if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                    process.destroyForcibly()
+                    failureMessage = "Превышено время ожидания проверки"
+                    false
+                } else {
+                    process.exitValue() == 0
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                failureMessage = "Проверка прервана"
+                false
+            } catch (e: Exception) {
+                failureMessage =
+                    e.message ?: e.javaClass.simpleName
+                false
             }
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            api.logging().logToOutput("[!] Монитор завершения сканирования прерван")
+
+            if (generation != nucleiPreflightGeneration) {
+                return@thread
+            }
+
+            ScannerConfig.isNucleiAvailable = available
+
+            if (!available) {
+                api.logging().logToOutput(
+                    "[NUCLEI] Проверка не пройдена: " +
+                            (failureMessage ?: "путь или запуск недоступен") +
+                            ". Путь: $nucleiPath"
+                )
+            } else {
+                api.logging().logToOutput(
+                    "[NUCLEI] Исполняемый файл доступен: $nucleiPath"
+                )
+            }
+
+            dashboard.updateNucleiStatus(available)
         }
     }
 
-    // =========================================================================
-    // БЛОК ПАРСИНГА: Извлечение параметров из запроса для последующей мутации
-    // =========================================================================
+    // ================================================================
+    // СТАТУС И СНИМОК АУДИТА
+    // ================================================================
 
-    // Извлекает числовые значения, UUID и префиксные ID из пути URL
-    private fun extractPathParams(url: String): List<String> {
+    fun auditSnapshot(): List<AuditStep> =
+        auditLog.toList()
+
+    private fun awaitAllScansAndFinalize(api: MontoyaApi) {
+        try {
+            var hadActiveSessions = false
+            var idleRounds = 0
+
+            while (!Thread.currentThread().isInterrupted) {
+                if (activeSessions.isNotEmpty()) {
+                    hadActiveSessions = true
+                    idleRounds = 0
+                } else if (hadActiveSessions) {
+                    idleRounds++
+
+                    if (idleRounds >= 2) {
+                        dashboard.finalizeScanStatus(
+                            trackedRequests.size
+                        )
+
+                        hadActiveSessions = false
+                        idleRounds = 0
+                    }
+                }
+
+                Thread.sleep(200)
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+
+            api.logging().logToOutput(
+                "[INFO] Монитор завершения сканирования остановлен"
+            )
+        }
+    }
+
+    // ================================================================
+    // ОБЩИЕ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+    // ================================================================
+
+    private fun isRealtimeTransportUrl(url: String): Boolean {
+        val path = runCatching {
+            java.net.URI(url).path.orEmpty().lowercase()
+        }.getOrDefault("")
+
+        return path == "/socket.io" ||
+                path.startsWith("/socket.io/") ||
+                path == "/engine.io" ||
+                path.startsWith("/engine.io/")
+    }
+
+    private fun requestOrigin(url: String): String? =
+        runCatching {
+            val uri = java.net.URI(url)
+
+            val scheme = uri.scheme?.lowercase()
+                ?: return@runCatching null
+
+            val host = uri.host?.lowercase()
+                ?: return@runCatching null
+
+            val port = if (uri.port >= 0) {
+                uri.port
+            } else if (scheme == "https") {
+                443
+            } else {
+                80
+            }
+
+            "$scheme://$host:$port"
+        }.getOrNull()
+
+    private fun normalizeFieldName(name: String): String =
+        name.lowercase().replace(
+            Regex("[^a-z0-9]"),
+            ""
+        )
+
+    private fun isIdentifierFieldName(name: String): Boolean {
+        val normalized = normalizeFieldName(name)
+
+        return normalized in identifierFieldNames ||
+                normalized in identifierFieldAliases
+    }
+
+    private fun isResourceSegment(segment: String): Boolean {
+        val normalized = normalizeFieldName(segment)
+
+        val configuredSegments =
+            ScannerConfig.idorResourceSegments
+                .map(::normalizeFieldName)
+                .toSet()
+
+        if (normalized in configuredSegments) {
+            return true
+        }
+
+        val excludedSegments = setOf(
+            "api", "rest", "graphql",
+            "v1", "v2", "v3",
+            "auth", "login", "logout", "register",
+            "search", "health", "status",
+            "docs", "swagger",
+            "assets", "static", "public",
+            "me", "self", "whoami"
+        )
+
+        if (normalized in excludedSegments) {
+            return false
+        }
+
+        return normalized.length >= 5 &&
+                (
+                        normalized.endsWith("s") ||
+                                normalized.endsWith("items") ||
+                                normalized.endsWith("records") ||
+                                normalized.endsWith("resources")
+                        )
+    }
+
+    // ================================================================
+    // АВТОМАТИЧЕСКИЙ СБОР АВТОРИЗОВАННЫХ СЕССИЙ
+    // ================================================================
+
+    private fun calculateSessionFingerprint(
+        origin: String,
+        cookie: String,
+        authorization: String
+    ): String? {
+
+        val sessionCookies = cookie.split(";")
+            .mapNotNull { part ->
+                val separator = part.indexOf("=")
+
+                if (separator <= 0) {
+                    return@mapNotNull null
+                }
+
+                val name = part.substring(0, separator).trim()
+                val value = part.substring(separator + 1).trim()
+                val normalized = name.lowercase()
+
+                val isSessionCookie =
+                    normalized.contains("session") ||
+                            normalized.contains("token") ||
+                            normalized.contains("jwt") ||
+                            normalized.contains("auth") ||
+                            normalized == "sid" ||
+                            normalized.endsWith("sid") ||
+                            normalized == "jsessionid" ||
+                            normalized == "phpsessid"
+
+                if (isSessionCookie && value.isNotBlank()) {
+                    "$name=$value"
+                } else {
+                    null
+                }
+            }
+            .sorted()
+
+        val material = when {
+            sessionCookies.isNotEmpty() ->
+                "cookie:${sessionCookies.joinToString(";")}"
+
+            authorization.isNotBlank() ->
+                "authorization:${authorization.trim()}"
+
+            else -> return null
+        }
+
+        val bytes = MessageDigest.getInstance("SHA-256")
+            .digest(
+                "$origin|$material".toByteArray(Charsets.UTF_8)
+            )
+
+        return bytes.joinToString("") {
+            "%02x".format(it)
+        }
+    }
+
+    private fun extractJwtIdentityMarkers(
+        request: HttpRequest
+    ): Set<String> {
+
+        val tokens = mutableListOf<String>()
+
+        val authorization = request.headerValue("Authorization")
+            .orEmpty()
+            .trim()
+            .replace(
+                Regex(
+                    "^Bearer\\s+",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
+            .trim()
+
+        if (authorization.isNotBlank()) {
+            tokens.add(authorization)
+        }
+
+        request.headerValue("Cookie")
+            .orEmpty()
+            .split(";")
+            .forEach { part ->
+                val separator = part.indexOf("=")
+
+                if (separator <= 0) {
+                    return@forEach
+                }
+
+                val name = part.substring(0, separator)
+                    .trim()
+                    .lowercase()
+
+                val value = part.substring(separator + 1).trim()
+
+                if (
+                    name.contains("token") ||
+                    name.contains("jwt") ||
+                    name.contains("auth")
+                ) {
+                    tokens.add(value)
+                }
+            }
+
+        val identityClaims = setOf(
+            "sub",
+            "email",
+            "emailaddress",
+            "username",
+            "preferredusername",
+            "userid",
+            "uid",
+            "accountid"
+        )
+
+        val result = mutableSetOf<String>()
+
+        for (token in tokens) {
+            try {
+                val payload = token.split(".")
+                    .getOrNull(1)
+                    ?: continue
+
+                val padded = payload + "=".repeat(
+                    (4 - payload.length % 4) % 4
+                )
+
+                val decoded = Base64.getUrlDecoder()
+                    .decode(padded)
+
+                val json = ObjectMapper().readTree(
+                    String(decoded, Charsets.UTF_8)
+                )
+
+                fun visit(
+                    node: com.fasterxml.jackson.databind.JsonNode,
+                    path: String
+                ) {
+                    if (node.isArray) {
+                        node.forEachIndexed { index, child ->
+                            visit(child, "$path[$index]")
+                        }
+                        return
+                    }
+
+                    if (!node.isObject) return
+
+                    val fields = node.fields()
+
+                    while (fields.hasNext()) {
+                        val entry = fields.next()
+                        val key = normalizeFieldName(entry.key)
+                        val value = entry.value
+                        val currentPath = "$path.${entry.key}"
+
+                        val scopedId =
+                            key == "id" &&
+                                    listOf(
+                                        "user",
+                                        "account",
+                                        "profile"
+                                    ).any {
+                                        path.contains(
+                                            it,
+                                            ignoreCase = true
+                                        )
+                                    }
+
+                        if (
+                            value.isValueNode &&
+                            !value.isNull &&
+                            (key in identityClaims || scopedId)
+                        ) {
+                            val marker = value.asText().trim()
+
+                            if (
+                                marker.isNotBlank() &&
+                                marker != "null"
+                            ) {
+                                result.add(marker)
+                            }
+                        }
+
+                        visit(value, currentPath)
+                    }
+                }
+
+                visit(json, "$")
+            } catch (_: Exception) {
+                // Неподдерживаемый или непрозрачный токен пропускается.
+            }
+        }
+
+        return result
+    }
+
+    private fun captureAuthenticatedProfile(
+        request: HttpRequest,
+        api: MontoyaApi
+    ): TestAuthProfile? {
+
+        if (!ScannerConfig.autoCaptureAuthProfiles) {
+            return null
+        }
+
+        val cookie =
+            request.headerValue("Cookie").orEmpty()
+
+        val authorization =
+            request.headerValue("Authorization").orEmpty()
+
+        if (
+            cookie.isBlank() &&
+            authorization.isBlank()
+        ) {
+            return null
+        }
+
+        val origin = requestOrigin(request.url())
+            ?: return null
+
+        val fingerprint = calculateSessionFingerprint(
+            origin,
+            cookie,
+            authorization
+        ) ?: return null
+
+        val jwtMarkers =
+            extractJwtIdentityMarkers(request)
+
+        synchronized(profileCaptureLock) {
+            val currentProfiles =
+                ScannerConfig.testAuthProfiles
+
+            // Тот же пользователь с обновившимся JWT.
+            val identityMatch =
+                currentProfiles.firstOrNull { profile ->
+                    profile.origin == origin &&
+                            jwtMarkers.isNotEmpty() &&
+                            profile.identityMarkers.any { existing ->
+                                jwtMarkers.any {
+                                    existing.equals(
+                                        it,
+                                        ignoreCase = true
+                                    )
+                                }
+                            }
+                }
+
+            if (identityMatch != null) {
+                val updated = identityMatch.copy(
+                    cookie = cookie.ifBlank {
+                        identityMatch.cookie
+                    },
+                    authorization = authorization.ifBlank {
+                        identityMatch.authorization
+                    },
+                    sessionFingerprint = fingerprint,
+                    identityMarkers =
+                        identityMatch.identityMarkers + jwtMarkers
+                )
+
+                ScannerConfig.testAuthProfiles =
+                    currentProfiles.map {
+                        if (it.id == identityMatch.id) {
+                            updated
+                        } else {
+                            it
+                        }
+                    }
+
+                return updated
+            }
+
+            // Точное совпадение отпечатка.
+            val fingerprintMatch =
+                currentProfiles.firstOrNull {
+                    it.origin == origin &&
+                            it.sessionFingerprint == fingerprint
+                }
+
+            if (fingerprintMatch != null) {
+                val updated = fingerprintMatch.copy(
+                    cookie = cookie.ifBlank {
+                        fingerprintMatch.cookie
+                    },
+                    authorization = authorization.ifBlank {
+                        fingerprintMatch.authorization
+                    },
+                    identityMarkers =
+                        fingerprintMatch.identityMarkers + jwtMarkers
+                )
+
+                ScannerConfig.testAuthProfiles =
+                    currentProfiles.map {
+                        if (it.id == fingerprintMatch.id) {
+                            updated
+                        } else {
+                            it
+                        }
+                    }
+
+                return updated
+            }
+
+            val sameOriginProfiles =
+                currentProfiles.filter {
+                    it.origin == origin
+                }
+
+            // Временные сессии допускаются, потому что токены могут
+            // обновляться до получения идентификатора пользователя.
+            if (sameOriginProfiles.size >= 12) {
+                if (profileCaptureLimitLogged.add(origin)) {
+                    api.logging().logToOutput(
+                        "[SESSION-CAPTURE] Достигнут лимит временных " +
+                                "сессий для $origin"
+                    )
+                }
+
+                return null
+            }
+
+            val label = when (sameOriginProfiles.size) {
+                0 -> "A"
+                1 -> "B"
+                2 -> "C"
+                else -> "S${sameOriginProfiles.size + 1}"
+            }
+
+            val profile = TestAuthProfile(
+                id = "$origin|$label|${fingerprint.take(8)}",
+                displayName = "Аккаунт $label",
+                cookie = cookie,
+                authorization = authorization,
+                identityMarkers = jwtMarkers,
+                origin = origin,
+                sessionFingerprint = fingerprint
+            )
+
+            ScannerConfig.testAuthProfiles =
+                currentProfiles + profile
+
+            api.logging().logToOutput(
+                "[SESSION-CAPTURE] Обнаружена сессия $label для $origin. " +
+                        "JWT markers: ${jwtMarkers.size}"
+            )
+
+            return profile
+        }
+    }
+
+    private fun extractIdentityMarkersFromResponse(
+        url: String,
+        body: String
+    ): Set<String> {
+
+        val path = runCatching {
+            java.net.URI(url).path.orEmpty().lowercase()
+        }.getOrDefault("")
+
+        val isIdentityEndpoint = Regex(
+            """/(?:me|self|whoami|userinfo|current[-_]?user|current[-_]?account|profiles?|accounts?)(?:/|$)"""
+        ).containsMatchIn(path)
+
+        if (!isIdentityEndpoint) {
+            return emptySet()
+        }
+
+        val identityFields = setOf(
+            "id",
+            "user_id",
+            "userid",
+            "uid",
+            "email",
+            "emailaddress",
+            "username",
+            "preferred_username",
+            "sub",
+            "account_id",
+            "accountid"
+        )
+
+        return collectJsonScalarFields(
+            body,
+            identityFields
+        )
+            .filter { (fieldPath, value) ->
+                val leaf = normalizeFieldName(
+                    fieldPath.substringAfterLast(".")
+                )
+
+                val scopedId =
+                    leaf == "id" &&
+                            sensitiveOwnershipContexts.any { context ->
+                                fieldPath.contains(
+                                    context,
+                                    ignoreCase = true
+                                )
+                            }
+
+                value.isNotBlank() &&
+                        value != "null" &&
+                        (leaf != "id" || scopedId)
+            }
+            .values
+            .toSet()
+    }
+
+    private fun updateCapturedProfileIdentity(
+        request: HttpRequest,
+        body: String,
+        api: MontoyaApi
+    ) {
+        val profile = captureAuthenticatedProfile(
+            request,
+            api
+        ) ?: return
+
+        val markers = extractIdentityMarkersFromResponse(
+            request.url(),
+            body
+        )
+
+        if (markers.isEmpty()) return
+
+        synchronized(profileCaptureLock) {
+            val current =
+                ScannerConfig.testAuthProfiles
+
+            val identityMatch =
+                current.firstOrNull { existing ->
+                    existing.origin == profile.origin &&
+                            existing.id != profile.id &&
+                            existing.identityMarkers.any { existingMarker ->
+                                markers.any {
+                                    existingMarker.equals(
+                                        it,
+                                        ignoreCase = true
+                                    )
+                                }
+                            }
+                }
+
+            if (identityMatch != null) {
+                val merged = identityMatch.copy(
+                    cookie = profile.cookie.ifBlank {
+                        identityMatch.cookie
+                    },
+                    authorization = profile.authorization.ifBlank {
+                        identityMatch.authorization
+                    },
+                    sessionFingerprint =
+                        profile.sessionFingerprint,
+                    identityMarkers =
+                        identityMatch.identityMarkers + markers
+                )
+
+                ScannerConfig.testAuthProfiles =
+                    current.filterNot {
+                        it.id == profile.id ||
+                                it.id == identityMatch.id
+                    } + merged
+            } else {
+                ScannerConfig.testAuthProfiles =
+                    current.map { existing ->
+                        if (existing.id == profile.id) {
+                            existing.copy(
+                                identityMarkers =
+                                    existing.identityMarkers + markers
+                            )
+                        } else {
+                            existing
+                        }
+                    }
+            }
+        }
+    }
+
+    // ================================================================
+    // ПАРСИНГ ПАРАМЕТРОВ
+    // ================================================================
+
+    private fun extractPathParams(
+        url: String
+    ): List<String> {
         val path = url.substringBefore("?")
         val results = mutableListOf<String>()
 
-        // 1. Обычные числа
-        results.addAll(Regex("/(\\d+)(?=/|$)").findAll(path).map { it.value }.toList())
-        // 2. UUID
-        results.addAll(ScannerConfig.uuidRegex.findAll(path).map { it.value }.toList())
-        // 3. Префиксные ID (например, /cart/user_123 -> извлекаем "user_123")
-        results.addAll(ScannerConfig.prefixedIdRegex.findAll(path).map { it.value }.toList())
+        results.addAll(
+            Regex("/(\\d+)(?=/|$)")
+                .findAll(path)
+                .map { it.value }
+                .toList()
+        )
+
+        results.addAll(
+            ScannerConfig.uuidRegex
+                .findAll(path)
+                .map { it.value }
+                .toList()
+        )
+
+        results.addAll(
+            ScannerConfig.prefixedIdRegex
+                .findAll(path)
+                .map { it.value }
+                .toList()
+        )
 
         return results.distinct()
     }
 
-    // Парсит строку запроса (Query String) в Map, оставляя только потенциально опасные параметры
-    private fun extractQueryParams(url: String): Map<String, String> {
+    private fun extractQueryParams(
+        url: String
+    ): Map<String, String> {
         val queryPart = url.substringAfter("?", "")
-        if (queryPart.isEmpty()) return emptyMap()
+
+        if (queryPart.isEmpty()) {
+            return emptyMap()
+        }
 
         return queryPart.split("&")
             .map { it.split("=", limit = 2) }
             .filter { it.size == 2 }
-            // Фильтруем, оставляя только параметры из ScannerConfig.sensitiveFields
-            .filter { (key, _) -> ScannerConfig.sensitiveFields.any { field -> key.contains(field, ignoreCase = true) } }
-            .associate { it[0] to it[1] }
+            .filter { (key, _) ->
+                ScannerConfig.sensitiveFields.any { field ->
+                    key.contains(
+                        field,
+                        ignoreCase = true
+                    )
+                }
+            }
+            .associate {
+                it[0] to it[1]
+            }
     }
 
-    // Анализирует JSON-тело и извлекает поля, которые с высокой вероятностью являются идентификаторами или параметрами прав
-    private fun extractJsonBodyFields(body: String): Map<String, Any?> {
-        if (body.isBlank()) return emptyMap()
+    private fun extractJsonBodyFields(
+        body: String
+    ): Map<String, Any?> {
+        if (body.isBlank()) {
+            return emptyMap()
+        }
+
         return try {
             val json = ObjectMapper().readTree(body)
             val fields = mutableMapOf<String, Any?>()
+
+            if (!json.isObject) {
+                return emptyMap()
+            }
+
             json.fields().forEach { (key, value) ->
-                // Эвристика: ищем ключевые слова, характерные для ID-полей и ролей
-                if (ScannerConfig.sensitiveFields.any { field -> key.contains(field, ignoreCase = true) }) {
+                if (
+                    ScannerConfig.sensitiveFields.any { field ->
+                        key.contains(
+                            field,
+                            ignoreCase = true
+                        )
+                    }
+                ) {
                     fields[key] = when {
                         value.isNumber -> value.asInt()
                         value.isTextual -> value.asText()
@@ -264,192 +1208,1146 @@ class MyExtension : BurpExtension {
                     }
                 }
             }
+
             fields
         } catch (_: Exception) {
-            emptyMap() // Возвращаем пустую карту при невалидном JSON
+            emptyMap()
         }
     }
 
-    // =========================================================================
-    // БЛОК МУТАЦИИ: Генерация модифицированных запросов для проверки IDOR и эскалации
-    // =========================================================================
+    // ================================================================
+    // ГЕНЕРАЦИЯ МУТИРОВАННЫХ ЗАПРОСОВ
+    // ================================================================
 
-    private fun generateMutatedRequests(original: HttpRequest, tracked: TrackedRequest): List<Pair<String, HttpRequest>> {
-        val mutations = mutableListOf<Pair<String, HttpRequest>>()
+    private fun candidateIdsFor(
+        originalValue: String
+    ): List<String> {
+        val current = originalValue.trim()
 
-        // 1. Мутация Cookie (базовая проверка на обход аутентификации)
-        mutations.add("Cookie: подмена токена" to prepareModifiedRequest(original, "token=invalid_token_12345"))
+        if (current.isEmpty()) {
+            return emptyList()
+        }
 
-        // 2. Мутация Path Parameters (замена ID в URL)
-        for (param in tracked.pathParams) {
-            for (victimId in ScannerConfig.victimIds) {
-                mutations.add("PathParam: $param -> /$victimId" to original.withPath(original.url().replaceFirst(param, "/$victimId")))
+        val configuredIds =
+            ScannerConfig.victimIds.toList()
+
+        val currentNumber = current.toLongOrNull()
+
+        if (currentNumber != null) {
+            return configuredIds.mapNotNull { candidate ->
+                val number = candidate.toLongOrNull()
+
+                candidate.takeIf {
+                    number != null &&
+                            number != currentNumber
+                }
+            }.distinct()
+        }
+
+        if (ScannerConfig.uuidRegex.matches(current)) {
+            return configuredIds.filter {
+                it != current &&
+                        ScannerConfig.uuidRegex.matches(it)
+            }.distinct()
+        }
+
+        val prefixMatch = Regex(
+            """^([A-Za-z][A-Za-z0-9_-]*[-_])(-?\d+)$"""
+        ).matchEntire(current)
+
+        if (prefixMatch != null) {
+            val prefix = prefixMatch.groupValues[1]
+            val currentSuffix =
+                prefixMatch.groupValues[2].toLongOrNull()
+
+            return configuredIds.mapNotNull { candidate ->
+                val number = candidate.toLongOrNull()
+                    ?: return@mapNotNull null
+
+                if (number == currentSuffix) {
+                    null
+                } else {
+                    "$prefix$number"
+                }
+            }.distinct()
+        }
+
+        return emptyList()
+    }
+
+    private fun pathBounds(
+        url: String
+    ): Pair<Int, Int>? {
+        val schemeEnd = url.indexOf("://")
+
+        val pathStart = if (schemeEnd >= 0) {
+            val slash = url.indexOf("/", schemeEnd + 3)
+
+            if (slash < 0) {
+                return null
+            }
+
+            slash
+        } else {
+            0
+        }
+
+        val queryIndex = url.indexOf('?', pathStart)
+            .takeIf { it >= 0 }
+            ?: url.length
+
+        val fragmentIndex = url.indexOf('#', pathStart)
+            .takeIf { it >= 0 }
+            ?: url.length
+
+        return pathStart to minOf(
+            queryIndex,
+            fragmentIndex
+        )
+    }
+
+    private fun extractScopedPathIdentifiers(
+        url: String
+    ): List<ScopedPathIdentifier> {
+        val (start, end) = pathBounds(url)
+            ?: return emptyList()
+
+        val segments = url.substring(start, end)
+            .split("/")
+
+        return segments.mapIndexedNotNull { index, value ->
+            if (index == 0 || value.isBlank()) {
+                return@mapIndexedNotNull null
+            }
+
+            val resource = segments[index - 1].lowercase()
+
+            if (
+                isResourceSegment(resource) &&
+                candidateIdsFor(value).isNotEmpty()
+            ) {
+                ScopedPathIdentifier(
+                    segmentIndex = index,
+                    resourceSegment = resource,
+                    value = value
+                )
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun replacePathSegment(
+        url: String,
+        segmentIndex: Int,
+        replacement: String
+    ): String {
+        val (start, end) = pathBounds(url)
+            ?: return url
+
+        val segments = url.substring(start, end)
+            .split("/")
+            .toMutableList()
+
+        if (segmentIndex !in segments.indices) {
+            return url
+        }
+
+        segments[segmentIndex] = replacement
+
+        return url.substring(0, start) +
+                segments.joinToString("/") +
+                url.substring(end)
+    }
+
+    private fun generateMutatedRequests(
+        original: HttpRequest,
+        tracked: TrackedRequest
+    ): List<Pair<String, HttpRequest>> {
+
+        val mutations =
+            mutableListOf<Pair<String, HttpRequest>>()
+
+        val requestMethod = original.method().uppercase()
+
+        // Операции записи отключены по умолчанию.
+        if (
+            !ScannerConfig.enableStateChangingMutations &&
+            requestMethod in setOf(
+                "POST", "PUT", "PATCH", "DELETE"
+            )
+        ) {
+            return emptyList()
+        }
+
+        // Path parameters.
+        for (
+        candidate in extractScopedPathIdentifiers(
+            original.url()
+        )
+        ) {
+            for (
+            victimId in candidateIdsFor(candidate.value)
+            ) {
+                val mutatedUrl = replacePathSegment(
+                    original.url(),
+                    candidate.segmentIndex,
+                    victimId
+                )
+
+                if (mutatedUrl == original.url()) {
+                    continue
+                }
+
+                val mutationDesc =
+                    "PathParam: /${candidate.value} -> /$victimId"
+
+                mutations.add(
+                    mutationDesc to original.withPath(mutatedUrl)
+                )
             }
         }
 
-        // 3. Мутация Query Parameters (безопасная пересборка URL)
+        // Query parameters.
         for ((key, value) in tracked.queryParams) {
-            for (victimId in ScannerConfig.victimIds) {
-                val urlParts = original.url().split("?", limit = 2)
-                val query = if (urlParts.size > 1) urlParts[1] else ""
-                val newQueryParams = query.split("&").map { param ->
-                    val kv = param.split("=", limit = 2)
-                    if (kv.size == 2 && kv[0] == key) "$key=$victimId" else param
-                }.joinToString("&")
-                val newUrl = if (newQueryParams.isEmpty()) urlParts[0] else "${urlParts[0]}?$newQueryParams"
-                mutations.add("QueryParam: $key=$value -> $key=$victimId" to original.withPath(newUrl))
+            if (!isIdentifierFieldName(key)) {
+                continue
+            }
+
+            for (victimId in candidateIdsFor(value)) {
+                val urlParts = original.url()
+                    .split("?", limit = 2)
+
+                if (urlParts.size < 2) {
+                    continue
+                }
+
+                val query = urlParts[1]
+
+                val newQueryParams =
+                    query.split("&").map { rawParam ->
+                        val kv = rawParam.split(
+                            "=",
+                            limit = 2
+                        )
+
+                        if (
+                            kv.size == 2 &&
+                            kv[0] == key &&
+                            kv[1] == value
+                        ) {
+                            "$key=$victimId"
+                        } else {
+                            rawParam
+                        }
+                    }.joinToString("&")
+
+                if (newQueryParams == query) {
+                    continue
+                }
+
+                val newUrl =
+                    "${urlParts[0]}?$newQueryParams"
+
+                mutations.add(
+                    "QueryParam: $key=$value -> $key=$victimId" to
+                            original.withPath(newUrl)
+                )
             }
         }
 
-        // 4. Мутация JSON Body (безопасная модификация через AST-дерево ObjectNode)
-        if (original.bodyToString().isNotBlank()) {
+        // JSON body.
+        val originalBody = original.bodyToString()
+
+        if (originalBody.isNotBlank()) {
             try {
                 val mapper = ObjectMapper()
+                val originalNode =
+                    mapper.readTree(originalBody) as? ObjectNode
 
-                // 4.1. Стандартная мутация ID-полей
-                for ((key, value) in tracked.jsonBodyFields) {
-                    for (victimId in ScannerConfig.victimIds) {
-                        val mutationNode = mapper.readTree(original.bodyToString()) as ObjectNode
-                        // Сохраняем оригинальный тип данных (Int или String)
-                        if (value is Int) mutationNode.put(key, victimId.toIntOrNull() ?: 1)
-                        else mutationNode.put(key, victimId)
+                if (originalNode != null) {
+                    for ((key, value) in tracked.jsonBodyFields) {
+                        if (!isIdentifierFieldName(key)) {
+                            continue
+                        }
 
-                        mutations.add("JsonBody: $key -> $victimId" to original.withBody(mapper.writeValueAsString(mutationNode)))
+                        val originalValue = value?.toString()
+                            ?.takeIf { it.isNotBlank() }
+                            ?: continue
+
+                        for (victimId in candidateIdsFor(originalValue)) {
+                            val mutationNode =
+                                mapper.readTree(originalBody) as? ObjectNode
+                                    ?: continue
+
+                            when (value) {
+                                is Int -> {
+                                    mutationNode.put(
+                                        key,
+                                        victimId.toIntOrNull()
+                                            ?: continue
+                                    )
+                                }
+
+                                is Long -> {
+                                    mutationNode.put(
+                                        key,
+                                        victimId.toLongOrNull()
+                                            ?: continue
+                                    )
+                                }
+
+                                is String -> {
+                                    mutationNode.put(
+                                        key,
+                                        victimId
+                                    )
+                                }
+
+                                else -> continue
+                            }
+
+                            mutations.add(
+                                "JsonBody: $key -> $victimId" to
+                                        original.withBody(
+                                            mapper.writeValueAsString(
+                                                mutationNode
+                                            )
+                                        )
+                            )
+                        }
                     }
                 }
-
-                // 4.2. Мутация привилегий и ролей (Вертикальная эскалация)
-                val roleFields = tracked.jsonBodyFields.keys.filter { k ->
-                    ScannerConfig.sensitiveFields.any { field ->
-                        k.contains(field, ignoreCase = true) && (field.contains("role") || field.contains("admin") || field.contains("privilege"))
-                    }
-                }
-
-                for (field in roleFields) {
-                    for (payload in ScannerConfig.privilegePayloads) {
-                        val mutationNode = mapper.readTree(original.bodyToString()) as ObjectNode
-                        if (payload == "true") mutationNode.put(field, true)
-                        else if (payload == "false") mutationNode.put(field, false)
-                        else if (payload.toIntOrNull() != null) mutationNode.put(field, payload.toInt())
-                        else mutationNode.put(field, payload)
-
-                        mutations.add("PrivilegeEscalation: $field -> $payload" to original.withBody(mapper.writeValueAsString(mutationNode)))
-                    }
-                }
-            } catch (_: Exception) { } // Игнорируем ошибки парсинга
+            } catch (_: Exception) {
+                // Некорректное JSON-тело пропускается.
+            }
         }
 
-        // 5. Мутация HTTP-заголовков (Header-based IDOR / Access Control Bypass)
-        for (headerName in ScannerConfig.idorHeaders) {
-            for (victimId in ScannerConfig.victimIds) {
-                val mutationDesc = "Header: $headerName -> $victimId"
-                val mutatedReq = original.withAddedHeader(headerName, victimId)
-                mutations.add(mutationDesc to mutatedReq)
+        // Identity headers.
+        for (headerName in ScannerConfig.idorIdentityHeaders) {
+            val originalValue =
+                original.headerValue(headerName)
+                    .orEmpty()
+                    .trim()
+
+            if (originalValue.isEmpty()) {
+                continue
+            }
+
+            for (victimId in candidateIdsFor(originalValue)) {
+                val mutatedRequest =
+                    original.withUpdatedHeader(
+                        headerName,
+                        victimId
+                    )
+
+                mutations.add(
+                    "Header: $headerName -> $victimId" to
+                            mutatedRequest
+                )
             }
         }
 
         return mutations
     }
 
-    // =========================================================================
-    // БЛОК ВСПОМОГАТЕЛЬНЫХ ФУНКЦИЙ
-    // =========================================================================
+    // ================================================================
+    // ОТПРАВКА HTTP-ЗАПРОСОВ
+    // ================================================================
 
-    // Подготовка запроса: удаление заголовков кэша и подмена Cookie
-    private fun prepareModifiedRequest(original: HttpRequest, newCookieValue: String): HttpRequest =
-        original.withRemovedHeader("If-None-Match")
+    private fun prepareModifiedRequest(
+        original: HttpRequest,
+        newCookieValue: String
+    ): HttpRequest =
+        original
+            .withRemovedHeader("If-None-Match")
             .withRemovedHeader("If-Modified-Since")
             .withUpdatedHeader("Cache-Control", "no-cache")
             .withUpdatedHeader("Pragma", "no-cache")
             .withUpdatedHeader("Cookie", newCookieValue)
 
-    // Обертка для отправки запроса и извлечения только части с ответом
-    private fun sendRequest(api: MontoyaApi, request: HttpRequest): HttpResponse = api.http().sendRequest(request).response()
+    private fun sendRequest(
+        api: MontoyaApi,
+        request: HttpRequest
+    ): HttpResponse =
+        api.http().sendRequest(request).response()
 
-    // Алгоритм Левенштейна для оценки семантической близости двух строк (тел ответов)
-    private fun levenshteinDistance(s1: String, s2: String): Int {
-        val len1 = s1.length; val len2 = s2.length
-        val dp = Array(len1 + 1) { IntArray(len2 + 1) }
-        for (i in 0..len1) dp[i][0] = i
-        for (j in 0..len2) dp[0][j] = j
-        for (i in 1..len1) {
-            for (j in 1..len2) {
-                val cost = if (s1[i - 1] == s2[j - 1]) 0 else 1
-                dp[i][j] = minOf(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
-            }
+    private fun applyProfileCredentials(
+        original: HttpRequest,
+        profile: TestAuthProfile
+    ): HttpRequest {
+
+        var request = original
+            .withRemovedHeader("Cookie")
+            .withRemovedHeader("Authorization")
+            .withRemovedHeader("If-None-Match")
+            .withRemovedHeader("If-Modified-Since")
+            .withUpdatedHeader("Cache-Control", "no-cache")
+            .withUpdatedHeader("Pragma", "no-cache")
+
+        if (profile.cookie.isNotBlank()) {
+            request = request.withHeader(
+                "Cookie",
+                profile.cookie
+            )
         }
-        return dp[len1][len2]
+
+        if (profile.authorization.isNotBlank()) {
+            request = request.withHeader(
+                "Authorization",
+                profile.authorization
+            )
+        }
+
+        return request
     }
 
-    // Очищает JSON-строку от известных динамических полей перед сравнением (снижает False Negatives)
-    private fun stripDynamicFields(jsonString: String): String {
+    // ================================================================
+    // JSON-ПАРСИНГ
+    // ================================================================
+
+    private fun isJsonResponse(
+        response: HttpResponse,
+        body: String
+    ): Boolean {
+        val mimeType =
+            response.headerValue("Content-Type")
+                ?.substringBefore(";")
+                ?.trim()
+                ?.lowercase()
+
+        if (mimeType != null) {
+            return mimeType == "application/json" ||
+                    mimeType.endsWith("+json")
+        }
+
+        val trimmedBody = body.trimStart()
+
+        return trimmedBody.startsWith("{") ||
+                trimmedBody.startsWith("[")
+    }
+
+    private fun collectJsonScalarFields(
+        body: String,
+        selectedFields: Set<String>
+    ): Map<String, String> {
+        if (body.isBlank()) {
+            return emptyMap()
+        }
+
+        return try {
+            val root = ObjectMapper().readTree(body)
+            val result = mutableMapOf<String, String>()
+
+            val normalizedFields =
+                selectedFields.map(::normalizeFieldName).toSet()
+
+            fun visit(
+                node: com.fasterxml.jackson.databind.JsonNode,
+                path: String
+            ) {
+                when {
+                    node.isObject -> {
+                        val iterator = node.fields()
+
+                        while (iterator.hasNext()) {
+                            val entry = iterator.next()
+                            val key = entry.key
+                            val value = entry.value
+                            val currentPath = "$path.$key"
+
+                            if (
+                                normalizeFieldName(key) in normalizedFields &&
+                                value.isValueNode &&
+                                !value.isNull
+                            ) {
+                                val scalarValue =
+                                    value.asText()
+
+                                if (
+                                    scalarValue.isNotBlank() &&
+                                    scalarValue != "null"
+                                ) {
+                                    result[currentPath] = scalarValue
+                                }
+                            }
+
+                            visit(value, currentPath)
+                        }
+                    }
+
+                    node.isArray -> {
+                        node.forEachIndexed { index, child ->
+                            visit(
+                                child,
+                                "$path[$index]"
+                            )
+                        }
+                    }
+                }
+            }
+
+            visit(root, "$")
+
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun collectOwnershipFields(
+        body: String
+    ): Map<String, String> {
+
+        val result = collectJsonScalarFields(
+            body,
+            ScannerConfig.ownershipFieldNames
+        ).toMutableMap()
+
+        val nestedIds = collectJsonScalarFields(
+            body,
+            setOf("id")
+        )
+
+        for ((path, value) in nestedIds) {
+            val normalizedPath = normalizeFieldName(path)
+
+            if (
+                sensitiveOwnershipContexts.any { context ->
+                    normalizedPath.contains(context)
+                }
+            ) {
+                result[path] = value
+            }
+        }
+
+        return result
+    }
+
+    private fun createProfileSnapshot(
+        profile: TestAuthProfile,
+        request: HttpRequest,
+        response: HttpResponse,
+        body: String
+    ): ProfileResourceSnapshot {
+
+        val contentType =
+            response.headerValue("Content-Type")
+                ?.substringBefore(";")
+                ?.trim()
+                ?.lowercase()
+
+        return ProfileResourceSnapshot(
+            profileId = profile.id,
+            profileName = profile.displayName,
+            url = request.url(),
+            statusCode = response.statusCode().toInt(),
+            contentType = contentType,
+            ownershipFields = collectOwnershipFields(body),
+            resourceIdentifiers = collectJsonScalarFields(
+                body,
+                ScannerConfig.resourceIdentifierFields
+            ),
+            sensitiveFields = collectJsonScalarFields(
+                body,
+                ScannerConfig.sensitiveDataFields
+            ),
+            request = request
+        )
+    }
+
+    // ================================================================
+    // CROSS-ACCOUNT IDOR
+    // ================================================================
+
+    private fun hasSharedResourceAndSensitiveData(
+        owner: ProfileResourceSnapshot,
+        accessor: ProfileResourceSnapshot
+    ): Boolean {
+
+        val sameResource =
+            owner.resourceIdentifiers.any { (path, value) ->
+                value.isNotBlank() &&
+                        accessor.resourceIdentifiers[path]
+                            ?.equals(
+                                value,
+                                ignoreCase = true
+                            ) == true
+            }
+
+        val sameSensitiveData =
+            owner.sensitiveFields.any { (path, value) ->
+                value.isNotBlank() &&
+                        accessor.sensitiveFields[path]
+                            ?.equals(
+                                value,
+                                ignoreCase = true
+                            ) == true
+            }
+
+        return sameResource && sameSensitiveData
+    }
+
+    private fun isCrossAccountCandidate(
+        tracked: TrackedRequest
+    ): Boolean {
+
+        if (!tracked.method.equals("GET", ignoreCase = true)) {
+            return false
+        }
+
+        val isPublic =
+            ScannerConfig.publicEndpoints.any {
+                tracked.url.contains(
+                    it,
+                    ignoreCase = true
+                )
+            }
+
+        if (isPublic) {
+            return false
+        }
+
+        val hasPathIdentifier =
+            extractScopedPathIdentifiers(
+                tracked.url
+            ).isNotEmpty()
+
+        val hasQueryIdentifier =
+            tracked.queryParams.keys.any(
+                ::isIdentifierFieldName
+            )
+
+        return hasPathIdentifier || hasQueryIdentifier
+    }
+
+    private fun addCrossAccountFinding(
+        api: MontoyaApi,
+        tracked: TrackedRequest,
+        owner: ProfileResourceSnapshot,
+        accessor: ProfileResourceSnapshot,
+        confirmedPath: String?,
+        sharedSensitiveData: Boolean
+    ) {
+        val confirmed = confirmedPath != null
+
+        val findingType =
+            if (confirmed) "IDOR Confirmed" else "IDOR Potential"
+
+        val severity =
+            if (confirmed) "High" else "Medium"
+
+        val vector =
+            "Cross-account: ${accessor.profileId} -> ${owner.profileId}"
+
+        val details = buildString {
+            appendLine(
+                if (confirmed) {
+                    "[CONFIRMED IDOR]"
+                } else {
+                    "[POTENTIAL IDOR]"
+                }
+            )
+
+            appendLine("URL: ${tracked.url}")
+            appendLine("Method: GET")
+            if (confirmed) {
+                appendLine("Resource owner profile: ${owner.profileName}")
+            } else {
+                appendLine(
+                    "Reference profile: ${owner.profileName} " +
+                            "(ownership not conclusively established)"
+                )
+            }
+            appendLine("Accessing profile: ${accessor.profileName}")
+            appendLine("HTTP status: ${accessor.statusCode}")
+
+            if (confirmed) {
+                appendLine("Ownership field: $confirmedPath")
+                appendLine(
+                    "The accessing profile received the ownership marker " +
+                            "observed in the owner's response."
+                )
+            } else {
+                appendLine(
+                    "The accessing profile received matching resource " +
+                            "identifier and sensitive field values."
+                )
+                appendLine(
+                    "Ownership could not be conclusively identified. " +
+                            "Manual verification is required."
+                )
+            }
+
+            appendLine(
+                "Sensitive data match: $sharedSensitiveData"
+            )
+        }.trimEnd()
+
+        dashboard.addFinding(
+            VulnerabilityFinding(
+                url = tracked.url,
+                type = findingType,
+                severity = severity,
+                details = details,
+                request = accessor.request,
+                successfulVectors = listOf(vector),
+                statusCode = accessor.statusCode,
+                responseDiff = null,
+                victimIdReflected = false,
+                sensitiveDataFound = sharedSensitiveData
+            )
+        )
+
+        api.logging().logToOutput(
+            "[IDOR-CROSS-ACCOUNT] $findingType | " +
+                    "Owner: ${owner.profileId} | " +
+                    "Accessor: ${accessor.profileId} | " +
+                    "URL: ${tracked.url}"
+        )
+    }
+
+    private fun testCrossAccountAccess(
+        api: MontoyaApi,
+        tracked: TrackedRequest,
+        requestTemplate: HttpRequest
+    ) {
+        if (!ScannerConfig.crossAccountIdorEnabled) {
+            return
+        }
+
+        if (!isCrossAccountCandidate(tracked)) {
+            return
+        }
+
+        val targetOrigin =
+            requestOrigin(tracked.url)
+                ?: return
+
+        val profiles =
+            ScannerConfig.testAuthProfiles
+                .toList()
+                .filter { profile ->
+                    profile.origin == targetOrigin &&
+                            profile.isConfigured
+                }
+
+        if (profiles.size < 2) {
+            api.logging().logToOutput(
+                "[IDOR-CROSS-ACCOUNT] Проверка пропущена: " +
+                        "недостаточно настроенных профилей."
+            )
+            return
+        }
+
+        val snapshots =
+            mutableListOf<ProfileResourceSnapshot>()
+
+        for (profile in profiles) {
+            try {
+                val profileRequest =
+                    applyProfileCredentials(
+                        requestTemplate,
+                        profile
+                    )
+
+                val response = sendRequest(
+                    api,
+                    profileRequest
+                )
+
+                val body = response.bodyToString()
+
+                val authorizationToken = profile.authorization
+                    .trim()
+                    .replace(
+                        Regex("^Bearer\\s+", RegexOption.IGNORE_CASE),
+                        ""
+                    )
+                    .trim()
+
+                val cookieToken = profile.cookie
+                    .split(";")
+                    .firstOrNull {
+                        it.substringBefore("=")
+                            .trim()
+                            .equals("token", ignoreCase = true)
+                    }
+                    ?.substringAfter("=")
+                    ?.trim()
+                    .orEmpty()
+
+                val credentialsMatch =
+                    authorizationToken.isNotBlank() &&
+                            cookieToken.isNotBlank() &&
+                            authorizationToken == cookieToken
+
+                val bodyHint = body
+                    .take(180)
+                    .replace(Regex("[\\r\\n]+"), " ")
+                    .replace(
+                        Regex("""eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"""),
+                        "[JWT]"
+                    )
+
+                api.logging().logToOutput(
+                    "[CROSS-AUTH-DIAG] " +
+                            "Profile: ${profile.displayName} | " +
+                            "Bearer present: ${authorizationToken.isNotBlank()} | " +
+                            "Cookie token present: ${cookieToken.isNotBlank()} | " +
+                            "Credentials match: $credentialsMatch | " +
+                            "HTTP: ${response.statusCode()} | " +
+                            "Response: $bodyHint" +
+                            "Request Authorization present: | " +
+                            "${!profileRequest.headerValue("Authorization").isNullOrBlank()}"
+                )
+
+                if (!isJsonResponse(response, body)) {
+                    continue
+                }
+
+                snapshots.add(
+                    createProfileSnapshot(
+                        profile = profile,
+                        request = profileRequest,
+                        response = response,
+                        body = body
+                    )
+                )
+            } catch (e: Exception) {
+                api.logging().logToOutput(
+                    "[IDOR-CROSS-ACCOUNT] Ошибка запроса профиля " +
+                            "${profile.displayName}: " +
+                            e.javaClass.simpleName
+                )
+            }
+        }
+
+        if (snapshots.size < 2) {
+            return
+        }
+
+        val snapshotSummary = snapshots.joinToString(" | ") { snapshot ->
+            "${snapshot.profileName}: " +
+                    "HTTP=${snapshot.statusCode}, " +
+                    "ownershipFields=${snapshot.ownershipFields.keys}, " +
+                    "resourceIdentifiers=${snapshot.resourceIdentifiers.keys}, " +
+                    "sensitiveFields=${snapshot.sensitiveFields.keys}"
+        }
+
+        api.logging().logToOutput(
+            "[IDOR-CROSS-ACCOUNT] Snapshot summary: " +
+                    if (snapshotSummary.isBlank()) {
+                        "JSON snapshots отсутствуют"
+                    } else {
+                        snapshotSummary
+                    }
+        )
+
+        val markerOwners =
+            profiles.flatMap { profile ->
+                profile.identityMarkers.map { marker ->
+                    marker.trim().lowercase() to profile.id
+                }
+            }
+                .filter { it.first.isNotBlank() }
+                .groupBy(
+                    keySelector = { it.first },
+                    valueTransform = { it.second }
+                )
+                .filterValues { owners ->
+                    owners.distinct().size == 1
+                }
+                .mapValues { (_, owners) ->
+                    owners.first()
+                }
+
+        val successfulSnapshots =
+            snapshots.filter {
+                it.statusCode in 200..299
+            }
+
+        for (ownerSnapshot in successfulSnapshots) {
+            val ownOwnershipEvidence =
+                ownerSnapshot.ownershipFields
+                    .filterValues { value ->
+                        markerOwners[value.trim().lowercase()] ==
+                                ownerSnapshot.profileId
+                    }
+
+            for (accessorSnapshot in successfulSnapshots) {
+                if (
+                    accessorSnapshot.profileId ==
+                    ownerSnapshot.profileId
+                ) {
+                    continue
+                }
+
+                // Проверяем, что оба профиля получили один и тот же ресурс.
+                val sameResource =
+                    ownerSnapshot.resourceIdentifiers.any { (path, value) ->
+                        value.isNotBlank() &&
+                                accessorSnapshot.resourceIdentifiers[path]
+                                    ?.equals(
+                                        value,
+                                        ignoreCase = true
+                                    ) == true
+                    }
+
+                if (!sameResource) {
+                    continue
+                }
+
+                // Сравниваем значения чувствительных полей.
+                val sharedSensitiveData =
+                    ownerSnapshot.sensitiveFields.any { (path, value) ->
+                        value.isNotBlank() &&
+                                accessorSnapshot.sensitiveFields[path]
+                                    ?.equals(
+                                        value,
+                                        ignoreCase = true
+                                    ) == true
+                    }
+
+                // Подтверждение возможно только при совпадении ресурса
+                // и доказанного маркера его владельца.
+                val confirmedPath =
+                    ownOwnershipEvidence.entries
+                        .firstOrNull { (path, ownerMarker) ->
+                            accessorSnapshot.ownershipFields[path]
+                                ?.trim()
+                                ?.equals(
+                                    ownerMarker.trim(),
+                                    ignoreCase = true
+                                ) == true
+                        }
+                        ?.key
+
+                if (confirmedPath != null) {
+                    addCrossAccountFinding(
+                        api = api,
+                        tracked = tracked,
+                        owner = ownerSnapshot,
+                        accessor = accessorSnapshot,
+                        confirmedPath = confirmedPath,
+                        sharedSensitiveData = sharedSensitiveData
+                    )
+
+                    continue
+                }
+
+                // Если ресурс и чувствительные данные совпали,
+                // но владелец не установлен однозначно — только Potential.
+                if (sharedSensitiveData) {
+                    addCrossAccountFinding(
+                        api = api,
+                        tracked = tracked,
+                        owner = ownerSnapshot,
+                        accessor = accessorSnapshot,
+                        confirmedPath = null,
+                        sharedSensitiveData = true
+                    )
+                }
+            }
+        }
+    }
+
+    // ================================================================
+    // АНАЛИЗ ОТВЕТОВ
+    // ================================================================
+
+    private fun levenshteinDistance(
+        s1: String,
+        s2: String
+    ): Int {
+        if (s1 == s2) {
+            return 0
+        }
+
+        val first =
+            if (s1.length <= s2.length) s1 else s2
+
+        val second =
+            if (s1.length <= s2.length) s2 else s1
+
+        var previous =
+            IntArray(first.length + 1) { it }
+
+        var current =
+            IntArray(first.length + 1)
+
+        for (i in 1..second.length) {
+            current[0] = i
+
+            for (j in 1..first.length) {
+                val cost =
+                    if (second[i - 1] == first[j - 1]) 0 else 1
+
+                current[j] = minOf(
+                    previous[j] + 1,
+                    current[j - 1] + 1,
+                    previous[j - 1] + cost
+                )
+            }
+
+            val temp = previous
+            previous = current
+            current = temp
+        }
+
+        return previous[first.length]
+    }
+
+    private fun stripDynamicFields(
+        jsonString: String
+    ): String {
         return try {
             val mapper = ObjectMapper()
             val node = mapper.readTree(jsonString)
-            val dynamicKeys = listOf("timestamp", "time", "date", "csrf", "token", "nonce", "requestId")
 
-            fun removeKeys(n: com.fasterxml.jackson.databind.JsonNode) {
+            val dynamicKeys = listOf(
+                "timestamp", "time", "date",
+                "csrf", "token", "nonce", "requestId"
+            )
+
+            fun removeKeys(
+                n: com.fasterxml.jackson.databind.JsonNode
+            ) {
                 if (n.isObject) {
                     val objectNode = n as ObjectNode
-                    val fieldNames = objectNode.fieldNames().asSequence().toList()
+
+                    val fieldNames =
+                        objectNode.fieldNames()
+                            .asSequence()
+                            .toList()
+
                     for (fieldName in fieldNames) {
-                        if (dynamicKeys.any { fieldName.contains(it, ignoreCase = true) }) {
+                        if (
+                            dynamicKeys.any {
+                                fieldName.contains(
+                                    it,
+                                    ignoreCase = true
+                                )
+                            }
+                        ) {
                             objectNode.remove(fieldName)
                         } else {
-                            removeKeys(objectNode.get(fieldName))
+                            removeKeys(
+                                objectNode.get(fieldName)
+                            )
                         }
                     }
                 } else if (n.isArray) {
-                    n.forEach { removeKeys(it) }
+                    n.forEach {
+                        removeKeys(it)
+                    }
                 }
             }
+
             removeKeys(node)
+
             mapper.writeValueAsString(node)
         } catch (_: Exception) {
-            jsonString // Если не JSON, возвращаем как есть
+            jsonString
         }
     }
 
-    // Умная проверка ответа на наличие утечек информации (Info Disclosure)
-    private fun checkResponseForLeaks(body: String, statusCode: Int = 0): ResponseCheckResult {
+    private fun checkResponseForLeaks(
+        body: String,
+        statusCode: Int = 0
+    ): ResponseCheckResult {
+
         val lower = body.lowercase()
 
-        // Игнорируем стандартные 401/403 ответы, если они содержат типичный JSON с данными пользователя, а не стек-трейс
         if (statusCode == 401 || statusCode == 403) {
             try {
                 val json = ObjectMapper().readTree(body)
-                if (json.has("user") && (json.get("user").has("id") || json.get("user").has("email"))) {
+
+                if (
+                    json.has("user") &&
+                    (
+                            json.get("user").has("id") ||
+                                    json.get("user").has("email")
+                            )
+                ) {
                     return ResponseCheckResult.ERROR_GENERIC
                 }
-                if (json.has("id") && json.has("email")) {
+
+                if (
+                    json.has("id") &&
+                    json.has("email")
+                ) {
                     return ResponseCheckResult.ERROR_GENERIC
                 }
-                if (json.has("error") && json.has("message")) {
+
+                if (
+                    json.has("error") &&
+                    json.has("message")
+                ) {
                     return ResponseCheckResult.ERROR_GENERIC
                 }
             } catch (_: Exception) {
-                // Не JSON или ошибка парсинга - продолжаем проверку по ключевым словам
+                // Продолжаем проверку нестандартного ответа.
             }
         }
 
-        // Строгие паттерны утечек (стек-трейсы, SQL, пути, отладка)
-        if (ScannerConfig.infoLeakKeywords.any { lower.contains(it) }) {
+        val configuredKeywords =
+            ScannerConfig.infoLeakKeywords.toList()
+
+        val hasStrictLeakSignature =
+            strictInfoLeakPatterns.any { pattern ->
+                pattern.findAll(body).any { match ->
+                    configuredKeywords.any { keyword ->
+                        val normalizedKeyword =
+                            keyword.replace("\\\\", "\\")
+
+                        match.value.contains(
+                            normalizedKeyword,
+                            ignoreCase = true
+                        )
+                    }
+                }
+            }
+
+        if (hasStrictLeakSignature) {
             return ResponseCheckResult.INFO_LEAK
         }
 
-        if (ScannerConfig.genericErrors.any { lower.contains(it) }) {
+        val genericErrors =
+            ScannerConfig.genericErrors.toList()
+
+        if (
+            genericErrors.any {
+                lower.contains(it.lowercase())
+            }
+        ) {
             return ResponseCheckResult.ERROR_GENERIC
         }
 
         return ResponseCheckResult.SAFE
     }
 
-    // =========================================================================
-    // АНАЛИЗАТОР ВЕРДИКТА IDOR: многошаговая классификация ответа на мутацию
-    // Чистая функция: не трогает UI и сеть, потокобезопасна по своим данным.
-    // Читает config только через локальные val-копии (Set может редактироваться
-    // из SettingsDialog в UI-потоке -> снижаем риск ConcurrentModification).
-    // =========================================================================
+    private fun extractVictimIdFromMutation(
+        mutationType: String
+    ): String {
+        val rawValue =
+            mutationType.substringAfterLast("->", "").trim()
+
+        if (rawValue.isEmpty()) {
+            return ""
+        }
+
+        val candidate = rawValue
+            .substringAfterLast("=")
+            .trim()
+            .removePrefix("/")
+            .trim()
+
+        return ScannerConfig.victimIds.firstOrNull {
+            it.isNotBlank() && it == candidate
+        }.orEmpty()
+    }
+
     fun analyzeIdorResponse(
         originalMethod: String,
         victimId: String,
@@ -457,13 +2355,19 @@ class MyExtension : BurpExtension {
         mutatedResponse: HttpResponse,
         config: ScannerConfig
     ): IdorAnalysisResult {
-        val status: Int = mutatedResponse.statusCode().toInt()
-        val mutatedBody = mutatedResponse.bodyToString()
-        val method = originalMethod.uppercase()
-        val genericErrors = config.genericErrors.toList()   // snapshot вместо итерации по MutableSet
-        val sensitiveFields = config.sensitiveFields.toList()
 
-        // Формирование информативного detailsMessage для колонки Details
+        val status =
+            mutatedResponse.statusCode().toInt()
+
+        val mutatedBody =
+            mutatedResponse.bodyToString()
+
+        val method =
+            originalMethod.uppercase()
+
+        val genericErrors =
+            config.genericErrors.toSet()
+
         fun buildDetails(
             verdict: IdorVerdict,
             diffPct: Double = 0.0,
@@ -480,232 +2384,360 @@ class MyExtension : BurpExtension {
             $explanation
         """.trimIndent()
 
-        fun result(verdict: IdorVerdict, victim: Boolean = false, sensitive: Boolean = false,
-                   diff: Double = 0.0, explanation: String) =
-            IdorAnalysisResult(verdict, status, victim, sensitive, diff,
-                buildDetails(verdict, diff, victim, sensitive, explanation))
+        fun result(
+            verdict: IdorVerdict,
+            victim: Boolean = false,
+            sensitive: Boolean = false,
+            diff: Double = 0.0,
+            explanation: String
+        ) = IdorAnalysisResult(
+            verdict = verdict,
+            statusCode = status,
+            containsVictimId = victim,
+            containsSensitiveData = sensitive,
+            similarityPercentage = diff,
+            detailsMessage = buildDetails(
+                verdict,
+                diff,
+                victim,
+                sensitive,
+                explanation
+            )
+        )
 
-        // --- Шаг 1: доступ запрещён на уровне HTTP-статуса ---
         if (status in setOf(401, 403, 404)) {
-            return result(IdorVerdict.SafeDenied,
-                explanation = "Сервер корректно отклонил мутированный запрос (HTTP $status). Контроль доступа работает.")
+            return result(
+                IdorVerdict.SafeDenied,
+                explanation =
+                    "Сервер отклонил мутированный запрос (HTTP $status)."
+            )
         }
 
-        // Кэш diff-а для state-changing методов: считаем один раз при необходимости
-        fun responseDiffPercent(): Double {
-            val baseline = stripDynamicFields(baselineResponse.bodyToString())
-            val mutated = stripDynamicFields(mutatedBody)
-            val distance = levenshteinDistance(baseline, mutated)
-            return 100.0 - (distance.toDouble() / maxOf(baseline.length, mutated.length, 1) * 100.0)
+        if (
+            method in setOf(
+                "POST", "PUT", "PATCH", "DELETE"
+            )
+        ) {
+            return result(
+                IdorVerdict.FalsePositive,
+                explanation =
+                    "Ответ на операцию записи сам по себе не подтверждает " +
+                            "изменение чужого объекта."
+            )
         }
 
-        // --- Шаг 2: запись данных чужим объектом (State-Changing методы + 2xx) ---
-        if (method in setOf("POST", "PUT", "PATCH", "DELETE") && status in 200..299) {
-            val lower = mutatedBody.lowercase()
-            val hasGenericError = genericErrors.any { lower.contains(it) }
-            if (!hasGenericError) {
-                val diff = responseDiffPercent()
-                val identical = diff <= 100.0 - IdorAnalysisResult.IDENTICAL_SIMILARITY_THRESHOLD_PERCENT
-                val explanation = if (identical) {
-                    // Успешный 2xx на модификацию — сам факт отсутствия отказа уже является доказательством
-                    // BOLA; идентичность тела не отменяет вердикт
-                    "Операция изменения/удаления выполнена успешно (статус $status). " +
-                            "Отсутствие ошибок указывает на отсутствие контроля доступа (BOLA)."
-                } else {
-                    "$method вернул $status без признаков отказа: операция изменения данных " +
-                            "над чужим объектом (victim_id='$victimId') выполнена. Вероятна Horizontal/Vertical Privilege Escalation."
-                }
-                return result(IdorVerdict.CriticalModification, diff = diff, explanation = explanation)
-            }
-            return result(IdorVerdict.SafeDenied,
-                explanation = "$method отклонён на уровне тела ответа (generic error). Запись не произведена.")
+        if (method != "GET" || status !in 200..299) {
+            return result(
+                IdorVerdict.FalsePositive,
+                explanation =
+                    "Комбинация метода и статуса не позволяет сделать вывод об IDOR."
+            )
         }
 
-        // --- Шаг 3: чтение данных (GET + 2xx) ---
-        if (method == "GET" && status in 200..299) {
-            // 3а: отказ, «зашитый» в тело 200-го ответа
-            val lower = mutatedBody.lowercase()
-            if (genericErrors.any { lower.contains(it) }) {
-                return result(IdorVerdict.SafeDenied,
-                    explanation = "HTTP $status, но тело содержит признак отказа (generic error). Доступ к данным не получен.")
-            }
-
-            // 3б: рефлексия идентификатора жертвы в ответе
-            val containsVictimId = mutatedBody.contains(victimId)
-
-            // 3в: любые ключи/значения чувствительных полей в теле ответа
-            val containsSensitiveData = sensitiveFields.any { field ->
-                mutatedBody.contains(field, ignoreCase = true)
-            }
-
-            // 3г: сравнение ответов после очистки динамических полей (metric-safe Levenshtein)
-            val baseline = stripDynamicFields(baselineResponse.bodyToString())
-            val mutated = stripDynamicFields(mutatedBody)
-            val distance = levenshteinDistance(baseline, mutated)
-            val diffPercentage = 100.0 - (distance.toDouble() / maxOf(baseline.length, mutated.length, 1) * 100.0)
-
-            val hasEvidence = containsVictimId || containsSensitiveData
-            val isDifferent = diffPercentage > DIFF_THRESHOLD_PERCENT
-            val identical = diffPercentage <= 100.0 - IdorAnalysisResult.IDENTICAL_SIMILARITY_THRESHOLD_PERCENT
-
-            return when {
-                // 3д: есть доказательства утечки И ответы существенно различаются
-                hasEvidence && isDifferent -> result(
-                    IdorVerdict.HighExposure, containsVictimId, containsSensitiveData, diffPercentage,
-                    explanation = if (identical) {
-                        // Ответы семантически идентичны: совпадение ID/полей в одинаковых шаблонах
-                        // не доказывает чтение чужих данных — исключаем ложные утверждения
-                        "Ответы семантически идентичны (Diff: ${"%.1f".format(diffPercentage)}%). " +
-                                "Возможный False Positive или публичный ресурс."
-                    } else {
-                        // Формулировка согласована с метрикой: указывается именно процент РАЗЛИЧИЯ ответов
-                        "Ответ на мутированный запрос отличается от baseline на ${"%.1f".format(diffPercentage)}% " +
-                                "и содержит " + listOfNotNull(
-                            if (containsVictimId) "ID жертвы ('$victimId')" else null,
-                            if (containsSensitiveData) "чувствительные поля" else null
-                        ).joinToString(" и ") + ". Чужие данные прочитаны."
-                    }
-                )
-                // 3е: прямых доказательств нет, но содержимое изменилось — косвенный признак
-                !hasEvidence && isDifferent -> result(
-                    IdorVerdict.MediumPotential, false, false, diffPercentage,
-                    explanation = "Прямых маркеров (victim id / sensitive fields) не найдено, но тело ответа " +
-                            "существенно отличается от baseline (Различие ответов: ${"%.1f".format(diffPercentage)}%, " +
-                            "${distance} правок Левенштейна). Требуется ручная проверка в Repeater."
-                )
-                // 3ж: ответы почти идентичны — мутация проигнорирована сервером
-                else -> result(
-                    IdorVerdict.FalsePositive, containsVictimId, containsSensitiveData, diffPercentage,
-                    explanation = if (identical) {
-                        // Идентичные ответы: утверждения об утечке чужих данных исключены
-                        "Ответы семантически идентичны (Diff: ${"%.1f".format(diffPercentage)}%). " +
-                                "Возможный False Positive или публичный ресурс."
-                    } else {
-                        "Различие ответов <= ${Companion.DIFF_THRESHOLD_PERCENT}%: сервер вернул тот же контент, что и baseline. " +
-                                "Параметр/заголовок '$victimId' на обработку не влияет."
-                    }
-                )
-            }
+        if (victimId.isBlank()) {
+            return result(
+                IdorVerdict.FalsePositive,
+                explanation =
+                    "Не удалось извлечь подставленный идентификатор."
+            )
         }
 
-        // --- Фолбэк: нестандартная комбинация метода/статуса ---
-        return result(IdorVerdict.FalsePositive,
-            explanation = "Комбинация '$method / HTTP $status' не попадает ни под один сценарий эксплуатации. Анализ пропущен.")
+        val lowerBody =
+            mutatedBody.lowercase()
+
+        if (
+            genericErrors.any {
+                lowerBody.contains(it.lowercase())
+            }
+        ) {
+            return result(
+                IdorVerdict.SafeDenied,
+                explanation =
+                    "Тело ответа содержит признаки отказа или стандартной ошибки."
+            )
+        }
+
+        val baselineBody =
+            baselineResponse.bodyToString()
+
+        val baselineIdentifiers =
+            collectJsonScalarFields(
+                baselineBody,
+                identifierFieldNames
+            )
+
+        val mutatedIdentifiers =
+            collectJsonScalarFields(
+                mutatedBody,
+                identifierFieldNames
+            )
+
+        val containsVictimId =
+            mutatedIdentifiers.any { (path, value) ->
+                value == victimId &&
+                        baselineIdentifiers[path] != value
+            }
+
+        val sensitiveFieldNames =
+            config.sensitiveDataFields.toSet()
+
+        val baselineSensitive =
+            collectJsonScalarFields(
+                baselineBody,
+                sensitiveFieldNames
+            )
+
+        val mutatedSensitive =
+            collectJsonScalarFields(
+                mutatedBody,
+                sensitiveFieldNames
+            )
+
+        val containsSensitiveData =
+            mutatedSensitive.any { (path, value) ->
+                value.isNotBlank() &&
+                        baselineSensitive[path] != value
+            }
+
+        val normalizedBaseline =
+            stripDynamicFields(baselineBody)
+
+        val normalizedMutated =
+            stripDynamicFields(mutatedBody)
+
+        val distance =
+            levenshteinDistance(
+                normalizedBaseline,
+                normalizedMutated
+            )
+
+        val diffPercentage =
+            distance.toDouble() /
+                    maxOf(
+                        normalizedBaseline.length,
+                        normalizedMutated.length,
+                        1
+                    ) * 100.0
+
+        if (
+            containsVictimId &&
+            containsSensitiveData
+        ) {
+            return result(
+                verdict = IdorVerdict.MediumPotential,
+                victim = true,
+                sensitive = true,
+                diff = diffPercentage,
+                explanation =
+                    "Обнаружены два признака: подставленный идентификатор " +
+                            "и изменение значения чувствительного поля. " +
+                            "Принадлежность объекта другой учётной записи " +
+                            "нужно проверить отдельно."
+            )
+        }
+
+        return result(
+            verdict = IdorVerdict.FalsePositive,
+            victim = containsVictimId,
+            sensitive = containsSensitiveData,
+            diff = diffPercentage,
+            explanation =
+                "Ответ отличается от baseline, но этого недостаточно " +
+                        "для подтверждения IDOR."
+        )
     }
 
-    // =========================================================================
-    // АГРЕГАЦИЯ ОТЧЁТА: компактный структурированный details без "простыни" векторов
-    // Positive verdict = CriticalModification / HighExposure / MediumPotential
-    // (SafeDenied и FalsePositive в список успешных не попадают)
-    // =========================================================================
+    // ================================================================
+    // АГРЕГАЦИЯ IDOR
+    // ================================================================
 
-    // Проверка принадлежности вердикта к классу подтверждённых находок
-    private fun IdorVerdict.isVulnerable(): Boolean = when (this) {
-        IdorVerdict.CriticalModification,
-        IdorVerdict.HighExposure,
-        IdorVerdict.MediumPotential -> true
-        else -> false
-    }
+    private fun IdorVerdict.isVulnerable(): Boolean =
+        when (this) {
+            IdorVerdict.CriticalModification,
+            IdorVerdict.HighExposure,
+            IdorVerdict.MediumPotential -> true
 
-    /**
-     * Генерирует строго форматированный текст для поля details.
-     * Агрегация успешных векторов: вывод ограничивается тремя примерами для компактности отчёта;
-     * остальные помечаются строкой "... and N more vectors", полный список сохраняется в буфер находок
-     * и выгружается только при подробном экспорте.
-     */
+            else -> false
+        }
+
     fun generateStructuredDetails(
         finding: VulnerabilityFinding,
         analysisResults: List<Pair<String, IdorAnalysisResult>>,
         totalTested: Int = analysisResults.size
     ): String {
-        // Статистика берётся из best-вектора (максимальная критичность, при равенстве — максимальный diff)
-        val severityRank = mapOf("Critical" to 4, "High" to 3, "Medium" to 2, "Low" to 1, "Info" to 0)
-        val best = analysisResults.maxByOrNull { (severityRank[it.second.verdict.severity] ?: 0) * 1000 + it.second.similarityPercentage.toInt() }
-            ?.second
+
+        val severityRank = mapOf(
+            "Critical" to 4,
+            "High" to 3,
+            "Medium" to 2,
+            "Low" to 1,
+            "Info" to 0
+        )
+
+        val best =
+            analysisResults.maxByOrNull {
+                (severityRank[it.second.verdict.severity] ?: 0) *
+                        1000 +
+                        it.second.similarityPercentage.toInt()
+            }?.second
 
         return buildString {
             appendLine("=== IDOR FINDING ===")
-            appendLine(best?.verdict?.label ?: "Verdict: ${finding.type} (${finding.severity})")
+            appendLine(
+                best?.verdict?.label
+                    ?: "Verdict: ${finding.type} (${finding.severity})"
+            )
             appendLine("Severity: ${finding.severity}")
             appendLine("URL: ${finding.url}")
             appendLine()
-            appendLine("-- Successful Vectors Preview (${finding.successfulVectors.size}) --")
+
+            appendLine(
+                "-- Evidence Vectors Preview (${finding.successfulVectors.size}) --"
+            )
+
             if (finding.successfulVectors.isEmpty()) {
                 appendLine("(none)")
             } else {
-                // Не более 3-х примеров векторов, давших положительный вердикт
-                finding.successfulVectors.take(3).forEach { appendLine("* $it") }
-                // Скрытые записи: общее число попаданий минус отображённые примеры
-                val totalHits = analysisResults.size.coerceAtLeast(finding.successfulVectors.size)
+                finding.successfulVectors
+                    .take(3)
+                    .forEach {
+                        appendLine("* $it")
+                    }
+
+                val totalHits =
+                    analysisResults.size.coerceAtLeast(
+                        finding.successfulVectors.size
+                    )
+
                 if (totalHits > 3) {
-                    appendLine("... and ${totalHits - 3} more vectors")
+                    appendLine(
+                        "... and ${totalHits - 3} more vectors"
+                    )
                 }
             }
+
             appendLine()
             appendLine("-- Statistics --")
             appendLine("Total Tested: $totalTested")
-            appendLine("Successful Hits: ${analysisResults.size}")
-            appendLine("Max Response Diff: ${best?.let { "%.1f".format(it.similarityPercentage) + "%" } ?: "N/A"}")
-            appendLine("Victim ID Reflected: ${finding.victimIdReflected}")
-            appendLine("Sensitive Data Found: ${finding.sensitiveDataFound}")
+            appendLine("Evidence Hits: ${analysisResults.size}")
+
+            appendLine(
+                "Max Response Diff: ${
+                    best?.let {
+                        "%.1f".format(it.similarityPercentage) + "%"
+                    } ?: "N/A"
+                }"
+            )
+
+            appendLine(
+                "Victim ID Reflected: ${finding.victimIdReflected}"
+            )
+
+            appendLine(
+                "Sensitive Data Found: ${finding.sensitiveDataFound}"
+            )
+
             appendLine()
             appendLine("-- Analysis --")
-            // Текстовый блок анализатора содержит ту же метрику различия, что и поле responseDiff,
-            // поэтому дублирование строк Status/Method/Diff из detailsMessage исключено
-            val message = best?.detailsMessage.orEmpty()
-            appendLine(message.lines().dropWhile { line ->
-                line.startsWith("[") || line.startsWith("Status Code:") || line.startsWith("Method:") ||
-                        line.startsWith("Response Diff:") || line.startsWith("Victim ID Reflected:") ||
-                        line.startsWith("Sensitive Data Found:")
-            }.joinToString("\n").trim())
+
+            val message =
+                best?.detailsMessage.orEmpty()
+
+            appendLine(
+                message.lines()
+                    .dropWhile { line ->
+                        line.startsWith("[") ||
+                                line.startsWith("Status Code:") ||
+                                line.startsWith("Method:") ||
+                                line.startsWith("Response Diff:") ||
+                                line.startsWith("Victim ID Reflected:") ||
+                                line.startsWith("Sensitive Data Found:")
+                    }
+                    .joinToString("\n")
+                    .trim()
+            )
         }.trimEnd()
     }
 
-    /**
-     * Second-pass перегенерация компактного отчёта для уже сохранённой находки.
-     * Используется при экспорте: позволяет восстановить Statistics/Analysis по полному списку
-     * векторов без повторного сетевого анализа.
-     */
     fun rebuildDetailsFromFinding(
         finding: VulnerabilityFinding,
         allSuccessfulVectors: List<String>,
         verdictLabel: String? = null
     ): String {
-        val displayVectors = allSuccessfulVectors.take(3)
-        val diffText = finding.responseDiff?.let { "%.1f".format(it) } ?: "N/A"
-        val identical = finding.responseDiff != null &&
-                finding.responseDiff <= 100.0 - IdorAnalysisResult.IDENTICAL_SIMILARITY_THRESHOLD_PERCENT
+
+        val displayVectors =
+            allSuccessfulVectors.take(3)
+
+        val diffText =
+            finding.responseDiff?.let {
+                "%.1f".format(it)
+            } ?: "N/A"
+
+        val identical =
+            finding.responseDiff != null &&
+                    finding.responseDiff <=
+                    100.0 -
+                    IdorAnalysisResult.IDENTICAL_SIMILARITY_THRESHOLD_PERCENT
 
         return buildString {
             appendLine("=== IDOR FINDING ===")
-            appendLine(verdictLabel ?: finding.details.lineSequence().firstOrNull { it.startsWith("[") } ?: "Verdict: ${finding.type} (${finding.severity})")
+
+            appendLine(
+                verdictLabel
+                    ?: finding.details.lineSequence()
+                        .firstOrNull { it.startsWith("[") }
+                    ?: "Verdict: ${finding.type} (${finding.severity})"
+            )
+
             appendLine("Severity: ${finding.severity}")
             appendLine("URL: ${finding.url}")
             appendLine()
-            appendLine("-- Successful Vectors Preview (${allSuccessfulVectors.size}) --")
+
+            appendLine(
+                "-- Evidence Vectors Preview (${allSuccessfulVectors.size}) --"
+            )
+
             if (displayVectors.isEmpty()) {
                 appendLine("(none)")
             } else {
-                displayVectors.forEach { appendLine("* $it") }
+                displayVectors.forEach {
+                    appendLine("* $it")
+                }
+
                 if (allSuccessfulVectors.size > 3) {
-                    appendLine("... and ${allSuccessfulVectors.size - 3} more vectors")
+                    appendLine(
+                        "... and ${allSuccessfulVectors.size - 3} more vectors"
+                    )
                 }
             }
+
             appendLine()
             appendLine("-- Statistics --")
             appendLine("Total Tested: N/A")
-            appendLine("Successful Hits: ${allSuccessfulVectors.size}")
-            appendLine("Max Response Diff: $diffText${if (finding.responseDiff != null) "%" else ""}")
-            appendLine("Victim ID Reflected: ${finding.victimIdReflected}")
-            appendLine("Sensitive Data Found: ${finding.sensitiveDataFound}")
+            appendLine("Evidence Hits: ${allSuccessfulVectors.size}")
+
+            appendLine(
+                "Max Response Diff: $diffText" +
+                        if (finding.responseDiff != null) "%" else ""
+            )
+
+            appendLine(
+                "Victim ID Reflected: ${finding.victimIdReflected}"
+            )
+
+            appendLine(
+                "Sensitive Data Found: ${finding.sensitiveDataFound}"
+            )
+
             appendLine()
             appendLine("-- Analysis --")
+
             appendLine(
                 if (identical) {
-                    "Ответы семантически идентичны (Diff: $diffText%). Возможный False Positive или публичный ресурс."
+                    "Ответы практически идентичны. Возможен False Positive."
                 } else if (finding.responseDiff != null) {
-                    "Ответ на мутированный запрос отличается от baseline на $diffText%. " +
-                            "Чужие данные прочитаны."
+                    "Ответ отличается от baseline на $diffText%. " +
+                            "Метрика различия сама по себе не подтверждает IDOR."
                 } else {
                     "Метрика различия ответов недоступна."
                 }
@@ -713,87 +2745,276 @@ class MyExtension : BurpExtension {
         }.trimEnd()
     }
 
-    // =========================================================================
-    // БЛОК АНАЛИЗА И ОРКЕСТРАЦИИ
-    // =========================================================================
+    // ================================================================
+    // INFO DISCLOSURE
+    // ================================================================
 
-    private fun testIdorAdvanced(api: MontoyaApi, tracked: TrackedRequest) {
-        try {
-            // 1. Формируем "чистый" запрос, очищенный от заголовков кэша браузера
-            val cleanOriginalRequest = tracked.originalRequest
-                .withRemovedHeader("If-None-Match")
-                .withRemovedHeader("If-Modified-Since")
-                .withUpdatedHeader("Cache-Control", "no-cache")
+    private fun addInfoDisclosureFinding(
+        api: MontoyaApi,
+        tracked: TrackedRequest,
+        request: HttpRequest,
+        statusCode: Int,
+        successfulVectors: List<String>
+    ) {
+        val uniqueVectors =
+            successfulVectors.distinct()
 
-            // 2. Получаем базовую линию (Baseline)
-            val originalResponse = sendRequest(api, cleanOriginalRequest)
+        val preview =
+            uniqueVectors.take(3)
 
-            // 3. Baseline Check: если исходный запрос неуспешен (не 2xx), проверяем его на Info Disclosure, иначе пропускаем
-            if (originalResponse.statusCode() !in 200..299) {
-                if (checkResponseForLeaks(originalResponse.bodyToString(), originalResponse.statusCode().toInt()) == ResponseCheckResult.INFO_LEAK) {
-                    if (loggedInfoLeaks.add(tracked.url)) {
-                        api.logging().logToOutput("[!] НАЙДЕНА УТЕЧКА ИНФОРМАЦИИ (в исходном ответе): ${tracked.url}")
+        val details =
+            if (uniqueVectors.isEmpty()) {
+                "Пассивный анализ: обнаружены потенциальные маркеры, " +
+                        "активная мутация не применялась."
+            } else {
+                buildString {
+                    append(
+                        "Ответ содержит признаки утечки при мутации: "
+                    )
+
+                    append(
+                        preview.joinToString(", ")
+                    )
+
+                    if (uniqueVectors.size > 3) {
+                        append(
+                            " ... и ещё ${uniqueVectors.size - 3} векторов"
+                        )
                     }
-                    dashboard.addFinding(VulnerabilityFinding(
-                        url = tracked.url,
-                        type = "Info Disclosure",
-                        severity = "Medium",
-                        details = "Исходный запрос вернул ошибку (${originalResponse.statusCode()}) с признаками утечки",
-                        request = cleanOriginalRequest
-                    ))
                 }
-                api.logging().logToOutput("[INFO] Пропуск анализа ${tracked.url}: исходный статус ${originalResponse.statusCode()}")
+            }
+
+        if (loggedInfoLeaks.add(tracked.url)) {
+            api.logging().logToOutput(
+                "[!] НАЙДЕНА УТЕЧКА ИНФОРМАЦИИ: ${tracked.url}"
+            )
+        }
+
+        dashboard.addFinding(
+            VulnerabilityFinding(
+                url = tracked.url,
+                type = "Info Disclosure",
+                severity = "Medium",
+                details = details,
+                request = request,
+                statusCode = statusCode,
+                successfulVectors = preview
+            )
+        )
+    }
+
+    // ================================================================
+    // ОСНОВНОЙ IDOR-СКАНЕР
+    // ================================================================
+
+    private fun testIdorAdvanced(
+        api: MontoyaApi,
+        tracked: TrackedRequest
+    ) {
+        var scanStatusStarted = false
+
+        val scanId =
+            "${tracked.method} ${tracked.url}#${System.nanoTime()}"
+
+        try {
+            val cleanOriginalRequest =
+                tracked.originalRequest
+                    .withRemovedHeader("If-None-Match")
+                    .withRemovedHeader("If-Modified-Since")
+                    .withUpdatedHeader("Cache-Control", "no-cache")
+
+            val originalResponse =
+                sendRequest(
+                    api,
+                    cleanOriginalRequest
+                )
+
+            val baselineLeakDetected =
+                checkResponseForLeaks(
+                    originalResponse.bodyToString(),
+                    originalResponse.statusCode().toInt()
+                ) == ResponseCheckResult.INFO_LEAK
+
+            val targetOrigin = requestOrigin(tracked.url)
+
+            val originProfiles =
+                if (targetOrigin != null) {
+                    ScannerConfig.testAuthProfiles.filter { profile ->
+                        profile.origin == targetOrigin &&
+                                profile.isConfigured
+                    }
+                } else {
+                    emptyList()
+                }
+
+            val identityReadyProfiles =
+                originProfiles.count { profile ->
+                    profile.identityMarkers.any { marker ->
+                        marker.isNotBlank()
+                    }
+                }
+
+            val crossAccountCandidate =
+                isCrossAccountCandidate(tracked)
+
+            api.logging().logToOutput(
+                "[IDOR-CROSS-ACCOUNT] " +
+                        "Enabled: ${ScannerConfig.crossAccountIdorEnabled} | " +
+                        "Captured sessions: ${originProfiles.size} | " +
+                        "Identity-ready: $identityReadyProfiles | " +
+                        "Candidate: $crossAccountCandidate | " +
+                        "URL: ${tracked.url}"
+            )
+
+            if (ScannerConfig.crossAccountIdorEnabled) {
+                testCrossAccountAccess(
+                    api = api,
+                    tracked = tracked,
+                    requestTemplate = cleanOriginalRequest
+                )
+            }
+
+            if (originalResponse.statusCode().toInt() !in 200..299) {
+                if (baselineLeakDetected) {
+                    addInfoDisclosureFinding(
+                        api = api,
+                        tracked = tracked,
+                        request = cleanOriginalRequest,
+                        statusCode =
+                            originalResponse.statusCode().toInt(),
+                        successfulVectors = emptyList()
+                    )
+                }
+
+                api.logging().logToOutput(
+                    "[INFO] Пропуск анализа ${tracked.url}: " +
+                            "исходный статус ${originalResponse.statusCode()}"
+                )
+
                 return
             }
 
-            // 4. Генерируем мутации СРАЗУ, чтобы знать общее количество для прогресс-бара
-            val mutations = generateMutatedRequests(cleanOriginalRequest, tracked)
-            val totalMutations = mutations.size
+            // MIME-фильтр.
+            val responseMimeType =
+                originalResponse.headerValue("Content-Type")
+                    ?.substringBefore(";")
+                    ?.trim()
+                    ?.lowercase()
 
-            // Обновляем UI: начинаем сканирование
-            dashboard.updateScanStatus(tracked.url, totalMutations, trackedRequests.size)
+            val isIgnoredMimeType =
+                responseMimeType != null &&
+                        ScannerConfig.ignoredMimeTypes.any { ignored ->
+                            if (ignored.endsWith("/")) {
+                                responseMimeType.startsWith(ignored)
+                            } else {
+                                responseMimeType == ignored
+                            }
+                        }
 
-            val vulnerableMutations = mutableListOf<Pair<String, IdorAnalysisResult>>()
-            var testedCount = 0 // Счётчик реально отправленных мутаций для строки Statistics
+            if (isIgnoredMimeType) {
+                if (baselineLeakDetected) {
+                    addInfoDisclosureFinding(
+                        api = api,
+                        tracked = tracked,
+                        request = cleanOriginalRequest,
+                        statusCode =
+                            originalResponse.statusCode().toInt(),
+                        successfulVectors = emptyList()
+                    )
+                }
 
-            // 5. Проверяем все возможные мутации с обновлением прогресса
+                api.logging().logToOutput(
+                    "[INFO] Пропуск статического ресурса: " +
+                            "${tracked.url} ($responseMimeType)"
+                )
+
+                return
+            }
+
+            val mutations =
+                generateMutatedRequests(
+                    cleanOriginalRequest,
+                    tracked
+                )
+
+            val totalMutations =
+                mutations.size
+
+            if (totalMutations > 0) {
+                dashboard.updateScanStatus(
+                    scanId = scanId,
+                    url = tracked.url,
+                    totalMutations = totalMutations,
+                    currentQueueSize = activeScanCount.get()
+                )
+
+                scanStatusStarted = true
+            } else {
+                api.logging().logToOutput(
+                    "[INFO] IDOR-проверки пропущены для ${tracked.url}: " +
+                            "нет доступных безопасных мутаций " +
+                            "(HTTP-метод: ${tracked.method})."
+                )
+            }
+
+            val vulnerableMutations =
+                mutableListOf<Pair<String, IdorAnalysisResult>>()
+
+            val infoLeakMutations =
+                mutableListOf<Triple<String, HttpRequest, Int>>()
+
+            var testedCount = 0
+
             for ((index, pair) in mutations.withIndex()) {
                 val (mutationType, mutatedRequest) = pair
 
-                // Обновляем прогресс-бар
-                dashboard.updateScanProgress(index + 1)
                 testedCount++
 
-                val mutatedResponse = sendRequest(api, mutatedRequest)
-                val checkResult = checkResponseForLeaks(mutatedResponse.bodyToString(), mutatedResponse.statusCode().toInt())
-
-                // СЦЕНАРИЙ А: Обнаружена утечка информации (Info Disclosure)
-                if (checkResult == ResponseCheckResult.INFO_LEAK) {
-                    if (loggedInfoLeaks.add(tracked.url)) {
-                        api.logging().logToOutput("[!] НАЙДЕНА УТЕЧКА ИНФОРМАЦИИ (Info Disclosure): ${tracked.url}")
-                    }
-                    dashboard.addFinding(VulnerabilityFinding(
-                        url = tracked.url,
-                        type = "Info Disclosure",
-                        severity = "Medium",
-                        details = "Ответ содержит признаки утечки при мутации: $mutationType",
-                        request = mutatedRequest,
-                        statusCode = mutatedResponse.statusCode().toInt()
-                    ))
-                }
-                // СЦЕНАРИЙ Б: Ответ безопасен, проверяем на IDOR через новый анализатор вердиктов
-                else {
-                    val extractedVictimId = ScannerConfig.victimIds.firstOrNull { mutationType.contains(it) } ?: ""
-                    val analysis = analyzeIdorResponse(
-                        originalMethod = tracked.method,
-                        victimId = extractedVictimId,
-                        baselineResponse = originalResponse,
-                        mutatedResponse = mutatedResponse,
-                        config = ScannerConfig
+                val mutatedResponse =
+                    sendRequest(
+                        api,
+                        mutatedRequest
                     )
 
-                    // Подробный аудит пишется для каждой мутации только при включённом режиме verboseExport;
-                    // в памяти удерживается сниппет тела ответа ограниченной длины
+                val checkResult =
+                    checkResponseForLeaks(
+                        mutatedResponse.bodyToString(),
+                        mutatedResponse.statusCode().toInt()
+                    )
+
+                if (checkResult == ResponseCheckResult.INFO_LEAK) {
+                    infoLeakMutations.add(
+                        Triple(
+                            mutationType,
+                            mutatedRequest,
+                            mutatedResponse.statusCode().toInt()
+                        )
+                    )
+                } else {
+                    val extractedVictimId =
+                        extractVictimIdFromMutation(
+                            mutationType
+                        )
+
+                    val analysis =
+                        analyzeIdorResponse(
+                            originalMethod = tracked.method,
+                            victimId = extractedVictimId,
+                            baselineResponse = originalResponse,
+                            mutatedResponse = mutatedResponse,
+                            config = ScannerConfig
+                        )
+
+                    api.logging().logToOutput(
+                        "[IDOR-CHECK] ${tracked.method} ${tracked.url} | " +
+                                "Vector: $mutationType | " +
+                                "HTTP: ${analysis.statusCode} | " +
+                                "Verdict: ${analysis.verdict.severity} | " +
+                                "Victim ID: ${analysis.containsVictimId} | " +
+                                "Sensitive Data: ${analysis.containsSensitiveData} | " +
+                                "Diff: ${"%.1f".format(analysis.similarityPercentage)}%"
+                    )
+
                     if (ScannerConfig.verboseExport) {
                         auditLog.add(
                             AuditStep(
@@ -802,148 +3023,445 @@ class MyExtension : BurpExtension {
                                 vectorType = mutationType,
                                 mutatedRequestRaw = mutatedRequest.toString(),
                                 responseStatusCode = analysis.statusCode,
-                                responseBodySnippet = mutatedResponse.bodyToString().take(500),
+                                responseBodySnippet =
+                                    mutatedResponse.bodyToString().take(500),
                                 verdictLabel = analysis.verdict.label,
-                                responseDiffPercent = analysis.similarityPercentage,
-                                victimIdReflected = analysis.containsVictimId,
-                                sensitiveDataFound = analysis.containsSensitiveData
+                                responseDiffPercent =
+                                    analysis.similarityPercentage,
+                                victimIdReflected =
+                                    analysis.containsVictimId,
+                                sensitiveDataFound =
+                                    analysis.containsSensitiveData
                             )
                         )
                     }
 
-                    // В уязвимые идут только подтверждённые вердикты (Critical / High / Medium);
-                    // SafeDenied / FalsePositive отсекаются и не попадают в список успешных векторов
                     if (analysis.verdict.isVulnerable()) {
-                        vulnerableMutations.add(mutationType to analysis)
+                        vulnerableMutations.add(
+                            mutationType to analysis
+                        )
                     }
                 }
+
+                dashboard.updateScanProgress(
+                    scanId,
+                    index + 1
+                )
             }
 
-            // 6. Формирование вердикта и исключение известных публичных эндпоинтов (False Positives)
+            val lastInfoLeak =
+                infoLeakMutations.lastOrNull()
+
+            if (
+                baselineLeakDetected ||
+                lastInfoLeak != null
+            ) {
+                addInfoDisclosureFinding(
+                    api = api,
+                    tracked = tracked,
+                    request =
+                        lastInfoLeak?.second ?: cleanOriginalRequest,
+                    statusCode =
+                        lastInfoLeak?.third
+                            ?: originalResponse.statusCode().toInt(),
+                    successfulVectors =
+                        infoLeakMutations.map { it.first }
+                )
+            }
+
+            // Положительные IDOR-векторы.
             if (vulnerableMutations.isNotEmpty()) {
-                val isKnownPublic = ScannerConfig.publicEndpoints.any { endpoint ->
-                    tracked.url.contains(endpoint, ignoreCase = true)
-                }
+                val isKnownPublic =
+                    ScannerConfig.publicEndpoints.any { endpoint ->
+                        tracked.url.contains(
+                            endpoint,
+                            ignoreCase = true
+                        )
+                    }
 
                 if (isKnownPublic) {
-                    api.logging().logToOutput("[*] Игнорировано: Публичный эндпоинт ${tracked.url} (False Positive)")
-                } else {
-                    // Агрегируем: берём вектор с максимальным уровнем критичности
-                    val severityRank = mapOf(
-                        "Critical" to 4, "High" to 3, "Medium" to 2, "Low" to 1, "Info" to 0
-                    )
-                    val (bestVector, bestAnalysis) = vulnerableMutations.maxByOrNull {
-                        severityRank[it.second.verdict.severity] ?: 0
-                    } ?: vulnerableMutations.first()
-
-                    api.logging().logToOutput("[!] НАЙДЕНА ПОТЕНЦИАЛЬНАЯ IDOR [${bestAnalysis.verdict.severity}]: ${tracked.url}")
-                    // В лог консоли выводится не более 3-х векторов; полный список сохраняется в буфер находок
                     api.logging().logToOutput(
-                        "[!] Подозрительные векторы (${vulnerableMutations.size}): " +
-                                vulnerableMutations.take(3).joinToString(", ") { it.first } +
-                                if (vulnerableMutations.size > 3) " ... and ${vulnerableMutations.size - 3} more" else ""
+                        "[*] Игнорировано: публичный эндпоинт " +
+                                "${tracked.url}"
+                    )
+                } else {
+                    val severityRank = mapOf(
+                        "Critical" to 4,
+                        "High" to 3,
+                        "Medium" to 2,
+                        "Low" to 1,
+                        "Info" to 0
                     )
 
-                    // Полный список успешных векторов сохраняем вне UI-модели для подробного экспорта
-                    allVectorsByFinding[tracked.url] = vulnerableMutations.map { it.first }
+                    val (_, bestAnalysis) =
+                        vulnerableMutations.maxByOrNull {
+                            severityRank[it.second.verdict.severity] ?: 0
+                        } ?: vulnerableMutations.first()
 
-                    // Находка: severity из вердикта best-вектора, details — компактный структурированный отчёт
+                    api.logging().logToOutput(
+                        "[!] НАЙДЕНА ПОТЕНЦИАЛЬНАЯ IDOR " +
+                                "[${bestAnalysis.verdict.severity}]: ${tracked.url}"
+                    )
+
+                    api.logging().logToOutput(
+                        "[!] Подозрительные векторы " +
+                                "(${vulnerableMutations.size}): " +
+                                vulnerableMutations.take(3)
+                                    .joinToString(", ") { it.first } +
+                                if (vulnerableMutations.size > 3) {
+                                    " ... и ещё ${vulnerableMutations.size - 3}"
+                                } else {
+                                    ""
+                                }
+                    )
+
+                    allVectorsByFinding[tracked.url] =
+                        vulnerableMutations.map { it.first }
+
                     val finding = VulnerabilityFinding(
                         url = tracked.url,
                         type = "IDOR",
-                        severity = bestAnalysis.verdict.severity,   // из вердикта, а не хардкод "High"
-                        details = "",                                // заполняется ниже через generateStructuredDetails
+                        severity =
+                            bestAnalysis.verdict.severity,
+                        details = "",
                         request = cleanOriginalRequest,
-                        // В модель попадает максимум 3 вектора — остальные доступны только через audit-экспорт
-                        successfulVectors = vulnerableMutations.map { it.first }.take(3),
+                        successfulVectors =
+                            vulnerableMutations.map { it.first }.take(3),
                         statusCode = bestAnalysis.statusCode,
-                        responseDiff = bestAnalysis.similarityPercentage,
-                        victimIdReflected = bestAnalysis.containsVictimId,
-                        sensitiveDataFound = bestAnalysis.containsSensitiveData
+                        responseDiff =
+                            bestAnalysis.similarityPercentage,
+                        victimIdReflected =
+                            bestAnalysis.containsVictimId,
+                        sensitiveDataFound =
+                            bestAnalysis.containsSensitiveData
                     )
 
                     dashboard.addFinding(
                         finding.copy(
-                            details = generateStructuredDetails(finding, vulnerableMutations, totalTested = testedCount)
+                            details = generateStructuredDetails(
+                                finding,
+                                vulnerableMutations,
+                                totalTested = testedCount
+                            )
                         )
                     )
                 }
             }
 
-            // 7. Триггер оркестрации: если в запросе есть параметры, запускаем параллельный скан Nuclei
-            if (tracked.queryParams.isNotEmpty() || tracked.jsonBodyFields.isNotEmpty() || tracked.method == "POST") {
-                thread(start = true, isDaemon = true) { runNucleiScan(api, cleanOriginalRequest) }
+            // Nuclei: только GET. Не повторяем операции записи.
+            if (
+                tracked.method == "GET" &&
+                (
+                        tracked.pathParams.isNotEmpty() ||
+                                tracked.queryParams.isNotEmpty()
+                        )
+            ) {
+                runNucleiScan(
+                    api,
+                    cleanOriginalRequest
+                )
             }
 
         } catch (e: Exception) {
-            api.logging().logToOutput("[!] Ошибка при анализе ${tracked.url}: ${e.message}")
+            api.logging().logToOutput(
+                "[!] Ошибка при анализе ${tracked.url}: " +
+                        (e.message ?: e.javaClass.simpleName)
+            )
         } finally {
-            // Сообщаем Dashboard о завершении анализа этого URL для корректной работы прогресс-бара
-            // (Важно: используем размер сгенерированных мутаций, а не empty list)
-            val mutationsCount = generateMutatedRequests(tracked.originalRequest, tracked).size
-            dashboard.completeScanUrl(mutationsCount)
+            if (scanStatusStarted) {
+                dashboard.completeScanUrl(scanId)
+            }
         }
     }
 
-    private fun runNucleiScan(api: MontoyaApi, request: HttpRequest) {
-        // Путь к бинарному файлу берётся из конфигурации; пустое значение — фоллбэк на поиск по PATH
-        val nucleiPath = ScannerConfig.nucleiExecutablePath.ifBlank { "nuclei" }
-        var tempFile: File? = null
-        try {
-            // Создание временного файла с Raw HTTP запросом
-            tempFile = File.createTempFile("autoscan_req_", ".txt").apply { writeText(request.toString()) }
+    // ================================================================
+    // NUCLEI: ОТДЕЛЬНЫЙ ПОТОК И ОГРАНИЧЕННАЯ ОЧЕРЕДЬ
+    // ================================================================
 
-            // Настройка процесса: вывод в NDJSON, таймаут на один запрос
-            val processBuilder = ProcessBuilder(listOf(nucleiPath, "-l", tempFile.absolutePath, "-json", "-timeout", "30")).apply {
-                redirectErrorStream(true)
-            }
-            api.logging().logToOutput("[NUCLEI] Запуск сканирования: ${request.url()}")
+    private fun restrictTempFilePermissions(file: File) {
+        runCatching {
+            Files.setPosixFilePermissions(
+                file.toPath(),
+                PosixFilePermissions.fromString("rw-------")
+            )
+        }
+    }
 
-            val process = processBuilder.start()
-            val reader = process.inputStream.bufferedReader()
-            val mapper = ObjectMapper()
-            var findingsCount = 0
-            var line: String?
+    private fun runNucleiScan(
+        api: MontoyaApi,
+        request: HttpRequest
+    ) {
+        if (!ScannerConfig.isNucleiAvailable) {
+            return
+        }
 
-            // Построчное чтение NDJSON вывода Nuclei
-            while (reader.readLine().also { line = it } != null) {
-                try {
-                    val jsonNode = mapper.readTree(line)
-                    val info = jsonNode["info"]
-                    val severity = info?.get("severity")?.asText()?.uppercase() ?: "UNKNOWN"
+        val origin =
+            requestOrigin(request.url())
+                ?: return
 
-                    // Фильтруем информационные сообщения, оставляем только реальные находки
-                    if (severity != "INFO" && severity != "UNKNOWN") {
-                        findingsCount++
-                        api.logging().logToOutput("[NUCLEI] НАЙДЕНО: [$severity] ${info?.get("name")?.asText() ?: "Unknown"}")
-                        dashboard.addFinding(VulnerabilityFinding(
-                            url = jsonNode["matched-at"]?.asText() ?: request.url(),
-                            type = "Nuclei",
-                            severity = severity,
-                            details = info?.get("name")?.asText() ?: "Unknown",
-                            request = request,
-                            statusCode = jsonNode["status-code"]?.asInt() ?: 0
-                        ))
-                    }
-                } catch (_: Exception) { } // Игнорируем служебные строки, не являющиеся JSON
-            }
-
-            process.waitFor()
-            api.logging().logToOutput("[NUCLEI] Сканирование завершено для: ${request.url()} (Найдено: $findingsCount)")
-        } catch (e: IOException) {
-            // Выводим ошибку отсутствия Nuclei только один раз за сессию, чтобы избежать спама в консоли Burp
-            if (!nucleiUnavailableLogged) {
-                nucleiUnavailableLogged = true
-                api.logging().logToOutput(
-                    "[NUCLEI] Ошибка запуска Nuclei. Проверьте путь в настройках: $nucleiPath. " +
-                            "Укажите абсолютный путь к бинарнику (например, /home/kali/go/bin/nuclei или C:\\nuclei\\nuclei.exe) " +
-                            "в Settings -> External Tools."
+        val normalizedPath =
+            runCatching {
+                java.net.URI(request.url()).path.orEmpty()
+            }.getOrDefault("unknown")
+                .replace(
+                    Regex("""/\d+(?=/|$)"""),
+                    "/{id}"
                 )
+                .let {
+                    ScannerConfig.uuidRegex.replace(
+                        it,
+                        "{uuid}"
+                    )
+                }
+
+        val scanKey =
+            "$origin|$normalizedPath"
+
+        if (!nucleiScanKeys.add(scanKey)) {
+            return
+        }
+
+        try {
+            nucleiExecutor.execute {
+                val tempFiles =
+                    mutableListOf<File>()
+
+                var completedSuccessfully = false
+
+                try {
+                    val nucleiPath =
+                        ScannerConfig.nucleiExecutablePath.ifBlank {
+                            "/usr/bin/nuclei"
+                        }
+
+                    val outputFile =
+                        File.createTempFile(
+                            "autoscan_nuclei_",
+                            ".jsonl"
+                        ).also {
+                            restrictTempFilePermissions(it)
+                            tempFiles.add(it)
+                        }
+
+                    val errorFile =
+                        File.createTempFile(
+                            "autoscan_nuclei_",
+                            ".err"
+                        ).also {
+                            restrictTempFilePermissions(it)
+                            tempFiles.add(it)
+                        }
+
+                    val mapper = ObjectMapper()
+
+                    val headers = buildList {
+                        request.headerValue("Cookie")
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let {
+                                add("Cookie: $it")
+                            }
+
+                        request.headerValue("Authorization")
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let {
+                                add("Authorization: $it")
+                            }
+                    }
+
+                    val configFile =
+                        if (headers.isNotEmpty()) {
+                            File.createTempFile(
+                                "autoscan_nuclei_config_",
+                                ".yaml"
+                            ).also { file ->
+                                restrictTempFilePermissions(file)
+                                tempFiles.add(file)
+
+                                file.writeText(
+                                    "header:\n" +
+                                            headers.joinToString("\n") { header ->
+                                                "  - ${mapper.writeValueAsString(header)}"
+                                            } +
+                                            "\n"
+                                )
+                            }
+                        } else {
+                            null
+                        }
+
+                    val command = mutableListOf(
+                        nucleiPath,
+                        "-u",
+                        request.url(),
+                        "-jsonl",
+                        "-silent",
+                        "-duc",
+                        "-no-interactsh",
+                        "-timeout",
+                        "30",
+                        "-rl",
+                        "5",
+                        "-c",
+                        "5"
+                    )
+
+                    if (configFile != null) {
+                        command.add("-config")
+                        command.add(configFile.absolutePath)
+                    }
+
+                    api.logging().logToOutput(
+                        "[NUCLEI] Запуск: ${request.url()} | " +
+                                "Executable: $nucleiPath"
+                    )
+
+                    val process = ProcessBuilder(command)
+                        .redirectOutput(outputFile)
+                        .redirectError(errorFile)
+                        .start()
+
+                    val finished = process.waitFor(
+                        2,
+                        TimeUnit.MINUTES
+                    )
+
+                    if (!finished) {
+                        process.destroyForcibly()
+
+                        api.logging().logToOutput(
+                            "[NUCLEI] Превышено время выполнения: " +
+                                    request.url()
+                        )
+
+                        return@execute
+                    }
+
+                    val exitCode =
+                        process.exitValue()
+
+                    if (exitCode != 0) {
+                        val errorText =
+                            errorFile.readText()
+                                .trim()
+                                .take(500)
+
+                        api.logging().logToOutput(
+                            "[NUCLEI] Ошибка выполнения. " +
+                                    "Exit code: $exitCode. " +
+                                    "Сообщение: ${
+                                        errorText.ifBlank {
+                                            "нет подробностей"
+                                        }
+                                    }"
+                        )
+
+                        return@execute
+                    }
+
+                    var findingsCount = 0
+
+                    outputFile.forEachLine { line ->
+                        if (line.isBlank()) {
+                            return@forEachLine
+                        }
+
+                        try {
+                            val jsonNode =
+                                mapper.readTree(line)
+
+                            val info =
+                                jsonNode["info"]
+
+                            val severity =
+                                info?.get("severity")
+                                    ?.asText()
+                                    ?.uppercase()
+                                    ?: "UNKNOWN"
+
+                            if (
+                                severity != "INFO" &&
+                                severity != "UNKNOWN"
+                            ) {
+                                findingsCount++
+
+                                val name =
+                                    info?.get("name")
+                                        ?.asText()
+                                        ?: "Unknown"
+
+                                api.logging().logToOutput(
+                                    "[NUCLEI] НАЙДЕНО: [$severity] $name"
+                                )
+
+                                dashboard.addFinding(
+                                    VulnerabilityFinding(
+                                        url = jsonNode["matched-at"]
+                                            ?.asText()
+                                            ?: request.url(),
+                                        type = "Nuclei",
+                                        severity = severity,
+                                        details = name,
+                                        request = request,
+                                        statusCode = jsonNode["status-code"]
+                                            ?.asInt()
+                                            ?: 0
+                                    )
+                                )
+                            }
+                        } catch (_: Exception) {
+                            // Неподходящая строка JSONL.
+                        }
+                    }
+
+                    completedSuccessfully = true
+
+                    api.logging().logToOutput(
+                        "[NUCLEI] Завершено: ${request.url()} | " +
+                                "Найдено: $findingsCount | Exit code: 0"
+                    )
+
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+
+                    api.logging().logToOutput(
+                        "[NUCLEI] Выполнение прервано: ${e.message}"
+                    )
+                } catch (e: IOException) {
+                    ScannerConfig.isNucleiAvailable = false
+                    dashboard.updateNucleiStatus(false)
+
+                    if (!nucleiUnavailableLogged) {
+                        nucleiUnavailableLogged = true
+
+                        api.logging().logToOutput(
+                            "[NUCLEI] Ошибка запуска. Проверьте путь: " +
+                                    ScannerConfig.nucleiExecutablePath
+                        )
+                    }
+                } catch (e: Exception) {
+                    api.logging().logToOutput(
+                        "[NUCLEI] Ошибка: " +
+                                (e.message ?: e.javaClass.simpleName)
+                    )
+                } finally {
+                    tempFiles.forEach { file ->
+                        runCatching {
+                            file.delete()
+                        }
+                    }
+
+                    if (!completedSuccessfully) {
+                        nucleiScanKeys.remove(scanKey)
+                    }
+                }
             }
-        } catch (e: Exception) {
-            api.logging().logToOutput("[!] Ошибка Nuclei: ${e.message}")
-        } finally {
-            tempFile?.delete() // Очистка временных файлов выполняется при любом исходе
+        } catch (_: RejectedExecutionException) {
+            nucleiScanKeys.remove(scanKey)
+
+            api.logging().logToOutput(
+                "[NUCLEI] Очередь заполнена. Проверка пропущена: " +
+                        request.url()
+            )
         }
     }
 }
