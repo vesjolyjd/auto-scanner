@@ -31,12 +31,15 @@ tasks.test {
     useJUnitPlatform()
 }
 
+
+// Обычный JAR оставляем для внутреннего использования.
+tasks.jar {
+    archiveClassifier.set("plain")
+}
+
+// Финальный JAR для Burp Suite.
 tasks.shadowJar {
     archiveBaseName.set("burp-plugin")
     archiveClassifier.set("")
     archiveVersion.set("")
-
-    // No package relocation is configured, so Kotlin metadata remapping is unnecessary.
-    @Suppress("DEPRECATION")
-    enableKotlinModuleRemapping = false
 }
