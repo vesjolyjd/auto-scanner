@@ -1,15 +1,20 @@
 package com.example.plugin
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Централизованная конфигурация сканера.
  */
 object ScannerConfig {
 
+    private fun <T> concurrentMutableSetOf(vararg values: T): MutableSet<T> {
+        return CopyOnWriteArraySet(values.toList())
+    }
+
     // ================================================================
     // 1. Маркеры аутентификации
     // ================================================================
 
-    val authMarkers = mutableSetOf(
+    val authMarkers = concurrentMutableSetOf(
         "token", "session", "jwt", "authorization", "apikey", "api_key",
         "access_token", "refresh_token", "auth", "bearer", "connect.sid"
     )
@@ -32,7 +37,7 @@ object ScannerConfig {
         "secret", "apikey", "accesstoken", "refreshtoken"
     )
 
-    val sensitiveFields = mutableSetOf(
+    val sensitiveFields = concurrentMutableSetOf(
         "id", "user_id", "userid", "uid",
         "account", "order", "basket",
         "profile", "role", "admin", "is_admin",
@@ -46,7 +51,7 @@ object ScannerConfig {
     // 3. Payloads повышения привилегий
     // ================================================================
 
-    val privilegePayloads = mutableSetOf(
+    val privilegePayloads = concurrentMutableSetOf(
         "admin", "administrator", "root", "superuser",
         "true", "false", "1", "0", "yes", "no", "user", "guest"
     )
@@ -55,7 +60,7 @@ object ScannerConfig {
     // 4. ID для тестовых мутаций
     // ================================================================
 
-    val victimIds = mutableSetOf(
+    val victimIds = concurrentMutableSetOf(
         "1", "2", "999", "0", "-1",
         "admin", "root", "me", "myself", "null", "undefined", "*",
         "00000000-0000-0000-0000-000000000000"
@@ -65,7 +70,7 @@ object ScannerConfig {
     // 5. Маркеры Info Disclosure
     // ================================================================
 
-    val infoLeakKeywords = mutableSetOf(
+    val infoLeakKeywords = concurrentMutableSetOf(
         "exception", "fatal", "syntax error", "invalid query",
         "stacktrace", "stack trace", "traceback", "die(",
         "throw new", "assertion failed", "debug",
@@ -80,7 +85,7 @@ object ScannerConfig {
     // 6. Общие ошибки
     // ================================================================
 
-    val genericErrors = mutableSetOf(
+    val genericErrors = concurrentMutableSetOf(
         "unauthorized", "forbidden", "not found", "invalid token",
         "access denied", "permission denied", "csrf", "rate limit",
         "too many requests", "bad request", "method not allowed"
@@ -90,7 +95,7 @@ object ScannerConfig {
     // 7. Публичные эндпоинты
     // ================================================================
 
-    val publicEndpoints = mutableSetOf(
+    val publicEndpoints = concurrentMutableSetOf(
         "/health",
         "/status",
         "/version",

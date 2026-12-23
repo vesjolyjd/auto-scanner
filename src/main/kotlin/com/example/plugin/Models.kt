@@ -1,6 +1,7 @@
 package com.example.plugin
 
 import burp.api.montoya.http.message.requests.HttpRequest
+import burp.api.montoya.http.message.responses.HttpResponse
 
 data class TestAuthProfile(
     val id: String,
@@ -28,6 +29,7 @@ data class ProfileResourceSnapshot(
     val profileName: String,
     val url: String,
     val statusCode: Int,
+    val response: HttpResponse,
     val contentType: String?,
     val ownershipFields: Map<String, String>,
     val resourceIdentifiers: Map<String, String>,
@@ -61,7 +63,8 @@ data class VulnerabilityFinding(
     val statusCode: Int = 0,
     val responseDiff: Double? = null,
     val victimIdReflected: Boolean = false,
-    val sensitiveDataFound: Boolean = false
+    val sensitiveDataFound: Boolean = false,
+    val response: HttpResponse? = null
 )
 
 /**

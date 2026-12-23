@@ -248,10 +248,15 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
             "IDOR Confirmed",
             "IDOR Potential",
             "Nuclei",
+            "Nuclei Info",
             "Info Disclosure"
         )
     )
-    private val severityFilter = JComboBox(arrayOf("All Severities", "CRITICAL", "HIGH", "MEDIUM", "LOW"))
+
+    private val severityFilter = JComboBox(
+        arrayOf("All Severities", "CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+    )
+
     private val nucleiStatusLabel = JLabel()
 
     // Элементы статистики
@@ -635,30 +640,63 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
 
     // Применение комбинированных фильтров (поиск + тип + критичность)
     private fun applyFilters() {
-        val searchText = searchField.text.trim().lowercase()
-        val selectedType = typeFilter.selectedItem as String
-        val selectedSeverity = severityFilter.selectedItem as String
+        val searchText = searchField.text.trim()
+        val selectedType = typeFilter.selectedItem as? String ?: "All Types"
+        val selectedSeverity =
+            severityFilter.selectedItem as? String ?: "All Severities"
+
         val filters = mutableListOf<RowFilter<FindingsTableModel, Int>>()
 
-        if (searchText.isNotEmpty()) filters.add(RowFilter.regexFilter("(?i)$searchText", 3, 4)) // Поиск по URL (3) и Details (4)
-        if (selectedType == "IDOR") {
+        // Поиск по URL и Details.
+        if (searchText.isNotEmpty()) {
             filters.add(
                 RowFilter.regexFilter(
-                    "^IDOR(?: Confirmed| Potential)?$",
-                    1
-                )
-            )
-        } else if (selectedType != "All Types") {
-            filters.add(
-                RowFilter.regexFilter(
-                    "^$selectedType\\$",
-                    1
+                    "(?i)${java.util.regex.Pattern.quote(searchText)}",
+                    3,
+                    4
                 )
             )
         }
-        if (selectedSeverity != "All Severities") filters.add(RowFilter.regexFilter("(?i)$selectedSeverity", 2))
 
-        sorter.rowFilter = if (filters.isEmpty()) null else RowFilter.andFilter(filters)
+        // Фильтр типов.
+        when (selectedType) {
+            "All Types" -> Unit
+
+            "IDOR" -> {
+                filters.add(
+                    RowFilter.regexFilter(
+                        "^IDOR(?: Confirmed| Potential)?$",
+                        1
+                    )
+                )
+            }
+
+            else -> {
+                filters.add(
+                    RowFilter.regexFilter(
+                        "^${java.util.regex.Pattern.quote(selectedType)}$",
+                        1
+                    )
+                )
+            }
+        }
+
+        // Фильтр критичности.
+        if (selectedSeverity != "All Severities") {
+            filters.add(
+                RowFilter.regexFilter(
+                    "(?i)${java.util.regex.Pattern.quote(selectedSeverity)}",
+                    2
+                )
+            )
+        }
+
+        sorter.rowFilter =
+            if (filters.isEmpty()) {
+                null
+            } else {
+                RowFilter.andFilter(filters)
+            }
     }
 
     // Отправка выбранного запроса в Burp Repeater
@@ -770,21 +808,97 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
                     .distinct()
                     .take(3)
             )
-            // Нормализуем URL, убирая query-параметры для лучшего поиска дубликатов
-            val baseUrl = newFinding.url.substringBefore("?")
+            // Убираем только fragment, сохраняя query-параметры ресурса.
+            val findingUrl = safeFinding.url.substringBefore("#")
 
-            // Ищем находку по базовому URL и типу
-            val existingIndex = findingsList.indexOfFirst {
-                it.url.substringBefore("?") == baseUrl && it.type == newFinding.type
+            // Для межаккаунтных находок учитываем направление доступа.
+            val crossAccountIdentity = safeFinding.successfulVectors
+                .filter {
+                    it.startsWith("Cross-account:", ignoreCase = true)
+                }
+                .sorted()
+                .joinToString("|")
+
+            // Для Nuclei разделяем находки по идентификатору шаблона.
+            // Разные matcher одного шаблона продолжают агрегироваться.
+            val nucleiTemplatePattern =
+                Regex("""(?im)^\s*Template:\s*([^\s]+)\s*$""")
+
+            val isNucleiFinding =
+                safeFinding.type.startsWith(
+                    "Nuclei",
+                    ignoreCase = true
+                )
+
+            val incomingNucleiTemplate =
+                if (isNucleiFinding) {
+                    nucleiTemplatePattern
+                        .find(safeFinding.details)
+                        ?.groupValues
+                        ?.getOrNull(1)
+                        ?.lowercase()
+                } else {
+                    null
+                }
+
+            // Ищем совпадение по URL, типу, направлению доступа
+            // и шаблону Nuclei, если это внешняя находка.
+            val existingIndex = findingsList.indexOfFirst { existing ->
+                val existingUrl =
+                    existing.url.substringBefore("#")
+
+                val existingCrossAccountIdentity =
+                    existing.successfulVectors
+                        .filter {
+                            it.startsWith(
+                                "Cross-account:",
+                                ignoreCase = true
+                            )
+                        }
+                        .sorted()
+                        .joinToString("|")
+
+                val sameNucleiTemplate =
+                    if (isNucleiFinding) {
+                        val existingTemplate =
+                            nucleiTemplatePattern
+                                .find(existing.details)
+                                ?.groupValues
+                                ?.getOrNull(1)
+                                ?.lowercase()
+
+                        existingTemplate == incomingNucleiTemplate
+                    } else {
+                        true
+                    }
+
+                existingUrl == findingUrl &&
+                        existing.type == safeFinding.type &&
+                        existingCrossAccountIdentity == crossAccountIdentity &&
+                        sameNucleiTemplate
             }
 
             if (existingIndex != -1) {
                 // Если есть, объединяем детали (чтобы не плодить дубликаты в таблице)
                 val existing = findingsList[existingIndex]
-                val mergedDetails = if (existing.details.contains(newFinding.details)) {
-                    existing.details
-                } else {
-                    "${existing.details}\n• ${newFinding.details}"
+                val incomingDetails = safeFinding.details
+                val existingDetailBlocks =
+                    existing.details.split("\n• ")
+
+                val mergedDetails = when {
+                    incomingDetails.isBlank() ->
+                        existing.details
+
+                    existing.details.isBlank() ->
+                        incomingDetails
+
+                    existingDetailBlocks.any {
+                        it == incomingDetails
+                    } ->
+                        existing.details
+
+                    else ->
+                        "${existing.details}\n• $incomingDetails"
                 }
                 val severityRank = mapOf(
                     "CRITICAL" to 4,
@@ -797,6 +911,7 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
                 val existingRank = severityRank[existing.severity.uppercase()] ?: 0
                 val incomingRank = severityRank[safeFinding.severity.uppercase()] ?: 0
                 val incomingIsStronger = incomingRank > existingRank
+                val incomingIsAtLeastAsStrong = incomingRank >= existingRank
 
                 val mergedFinding = existing.copy(
                     severity = if (incomingIsStronger) {
@@ -805,8 +920,20 @@ class AutoScannerDashboardPanel(private val api: MontoyaApi) : JPanel() {
                         existing.severity
                     },
                     details = mergedDetails,
-                    request = safeFinding.request,
-                    statusCode = if (incomingIsStronger) {
+                    request = if (incomingIsAtLeastAsStrong) {
+                        safeFinding.request
+                    } else {
+                        existing.request
+                    },
+                    response = if (
+                        incomingIsAtLeastAsStrong &&
+                        safeFinding.response != null
+                    ) {
+                        safeFinding.response
+                    } else {
+                        existing.response
+                    },
+                    statusCode = if (incomingIsAtLeastAsStrong) {
                         safeFinding.statusCode
                     } else {
                         existing.statusCode

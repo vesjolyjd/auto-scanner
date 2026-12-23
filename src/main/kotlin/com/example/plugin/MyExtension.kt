@@ -2,6 +2,8 @@ package com.example.plugin
 
 import burp.api.montoya.BurpExtension
 import burp.api.montoya.MontoyaApi
+import burp.api.montoya.http.RedirectionMode
+import burp.api.montoya.http.RequestOptions
 import burp.api.montoya.core.ToolType
 import burp.api.montoya.http.handler.*
 import burp.api.montoya.http.message.requests.HttpRequest
@@ -23,6 +25,10 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
+import burp.api.montoya.http.message.HttpRequestResponse
+import burp.api.montoya.scanner.audit.issues.AuditIssue
+import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence
+import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity
 
 enum class ResponseCheckResult {
     SAFE,
@@ -85,6 +91,32 @@ class MyExtension : BurpExtension {
     private val trackedRequestKeys =
         ConcurrentHashMap.newKeySet<String>()
 
+    private val trackedRequestStoreLock = Any()
+
+    private val trackedRequestKeysByIdentity =
+        java.util.IdentityHashMap<TrackedRequest, String>()
+
+    private val totalTrackedRequests =
+        AtomicInteger(0)
+
+    private val crossAccountInFlightKeys =
+        ConcurrentHashMap.newKeySet<String>()
+
+    private val crossAccountCompletedStates =
+        ConcurrentHashMap<String, String>()
+
+    private val crossAccountReplayQueuedKeys =
+        ConcurrentHashMap.newKeySet<String>()
+
+    private val crossAccountReplayTriggeredStates =
+        ConcurrentHashMap<String, String>()
+
+    private enum class CrossAccountCheckResult {
+        COMPLETED,
+        RETRYABLE,
+        SKIPPED
+    }
+
     private val loggedInfoLeaks =
         ConcurrentHashMap.newKeySet<String>()
 
@@ -124,6 +156,111 @@ class MyExtension : BurpExtension {
     // Ограниченная очередь Nuclei: только один процесс одновременно.
     private val nucleiScanKeys =
         ConcurrentHashMap.newKeySet<String>()
+
+    private val nucleiRetryAfter =
+        ConcurrentHashMap<String, Long>()
+
+    private val publishedBurpIssueKeys =
+        ConcurrentHashMap.newKeySet<String>()
+
+    private val publishedNucleiIssueKeys =
+        ConcurrentHashMap.newKeySet<String>()
+
+    private fun publishNucleiPrometheusIssue(
+        api: MontoyaApi,
+        matchedAt: String,
+        verification: PrometheusVerificationResult
+    ) {
+        if (!verification.confirmed) return
+
+        val evidence = verification.evidence ?: run {
+            api.logging().logToOutput(
+                "[BURP-ISSUE] Prometheus подтверждён, " +
+                        "но HTTP-доказательство отсутствует."
+            )
+            return
+        }
+
+        val issueName =
+            "Prometheus Metrics Endpoint Exposed Without Authentication"
+
+        val issueKey =
+            "prometheus-metrics|" +
+                    matchedAt.substringBefore("?")
+                        .substringBefore("#")
+                        .lowercase()
+
+        if (!publishedNucleiIssueKeys.add(issueKey)) {
+            return
+        }
+
+        try {
+            val existingIssue =
+                api.siteMap().issues().any { issue ->
+                    issue.name() == issueName &&
+                            issue.detail().contains(
+                                "Endpoint: $matchedAt"
+                            )
+                }
+
+            if (existingIssue) {
+                api.logging().logToOutput(
+                    "[BURP-ISSUE] Prometheus Issue уже существует: $matchedAt"
+                )
+                return
+            }
+
+            val detail = buildString {
+                appendLine(
+                    "Prometheus metrics endpoint is accessible without authentication."
+                )
+                appendLine()
+                appendLine("Endpoint: $matchedAt")
+                appendLine()
+                appendLine(verification.details)
+            }.trimEnd()
+
+            val issue = AuditIssue.auditIssue(
+                issueName,
+                detail,
+                """
+                Restrict access to the Prometheus metrics endpoint.
+                Expose metrics only to trusted monitoring systems.
+                Require authentication or enforce network-level access controls.
+            """.trimIndent(),
+                matchedAt,
+                AuditIssueSeverity.MEDIUM,
+                AuditIssueConfidence.CERTAIN,
+                """
+                The endpoint was independently requested without Cookie,
+                Authorization or Proxy-Authorization headers. The server
+                returned a successful response containing Prometheus HELP
+                and TYPE metadata.
+            """.trimIndent(),
+                """
+                Configure the application or reverse proxy to restrict
+                access to the metrics endpoint. Verify that unauthenticated
+                external clients cannot retrieve operational metrics.
+            """.trimIndent(),
+                AuditIssueSeverity.MEDIUM,
+                evidence
+            )
+
+            api.siteMap().add(issue)
+
+            api.logging().logToOutput(
+                "[BURP-ISSUE] Prometheus зарегистрирован: $matchedAt"
+            )
+
+        } catch (e: Exception) {
+            publishedNucleiIssueKeys.remove(issueKey)
+
+            api.logging().logToOutput(
+                "[BURP-ISSUE] Ошибка регистрации Prometheus: " +
+                        e.javaClass.simpleName
+            )
+        }
+    }
 
     private val nucleiExecutor =
         ThreadPoolExecutor(
@@ -208,7 +345,8 @@ class MyExtension : BurpExtension {
     )
 
     companion object {
-        const val DIFF_THRESHOLD_PERCENT = 15.0
+        private const val MAX_TRACKED_REQUESTS = 3
+        private const val MAX_AUTH_PROFILES_PER_ORIGIN = 2
 
         val currentInstance: MyExtension?
             get() = INSTANCE
@@ -254,6 +392,51 @@ class MyExtension : BurpExtension {
         }
 
         api.http().registerHttpHandler(object : HttpHandler {
+            private fun rememberTrackedRequest(
+                requestKey: String,
+                tracked: TrackedRequest
+            ): Boolean {
+                return synchronized(trackedRequestStoreLock) {
+
+                    if (!trackedRequestKeys.add(requestKey)) {
+                        return@synchronized false
+                    }
+
+                    trackedRequests.add(tracked)
+
+                    trackedRequestKeysByIdentity[tracked] = requestKey
+
+                    totalTrackedRequests.incrementAndGet()
+
+                    while (trackedRequests.size > MAX_TRACKED_REQUESTS) {
+                        val removed = trackedRequests.removeAt(0)
+
+                        val removedKey =
+                            trackedRequestKeysByIdentity.remove(removed)
+
+                        if (removedKey != null) {
+                            trackedRequestKeys.remove(removedKey)
+                        }
+
+                        // Удаляем завершённое состояние только тогда,
+                        // когда больше нет сохранённых запросов этого URL.
+                        val crossAccountKey =
+                            "${removed.method.uppercase()} " +
+                                    removed.url.substringBefore("#")
+
+                        val stillTracked = trackedRequests.any {
+                            "${it.method.uppercase()} " +
+                                    it.url.substringBefore("#") == crossAccountKey
+                        }
+
+                        if (!stillTracked) {
+                            crossAccountCompletedStates.remove(crossAccountKey)
+                        }
+                    }
+
+                    true
+                }
+            }
 
             override fun handleHttpRequestToBeSent(
                 requestToBeSent: HttpRequestToBeSent
@@ -263,6 +446,14 @@ class MyExtension : BurpExtension {
                     requestToBeSent.toolSource()
                         .isFromTool(ToolType.PROXY)
                 ) {
+
+                    // Не обрабатываем трафик за пределами Burp Scope.
+                    if (!requestToBeSent.isInScope()) {
+                        return RequestToBeSentAction.continueWith(
+                            requestToBeSent
+                        )
+                    }
+
                     val url = requestToBeSent.url()
 
                     if (isRealtimeTransportUrl(url)) {
@@ -302,6 +493,8 @@ class MyExtension : BurpExtension {
 
                     // Сначала собираем сессию. Это выполняется и для
                     // авторизованных запросов, которые не являются IDOR-кандидатами.
+                    val origin = requestOrigin(url)
+
                     val capturedProfile = if (hasAuthentication) {
                         captureAuthenticatedProfile(
                             requestToBeSent,
@@ -309,6 +502,29 @@ class MyExtension : BurpExtension {
                         )
                     } else {
                         null
+                    }
+
+                    if (origin != null && capturedProfile != null) {
+                        val profileState = crossAccountProfileState(origin)
+
+                        if (profileState == null) {
+                            crossAccountReplayTriggeredStates.remove(origin)
+                        } else {
+                            val previousState =
+                                crossAccountReplayTriggeredStates.put(
+                                    origin,
+                                    profileState
+                                )
+
+                            if (previousState != profileState) {
+                                api.logging().logToOutput(
+                                    "[SESSION-CAPTURE] Пара профилей готова. " +
+                                            "Запускается проверка накопленных запросов: $origin"
+                                )
+
+                                scheduleCrossAccountReplay(api, origin)
+                            }
+                        }
                     }
 
                     val hasPotentialIdentifiers =
@@ -348,8 +564,7 @@ class MyExtension : BurpExtension {
                         val requestKey =
                             "${tracked.method} ${tracked.url}#$sessionFingerprint"
 
-                        if (trackedRequestKeys.add(requestKey)) {
-                            trackedRequests.add(tracked)
+                        if (rememberTrackedRequest(requestKey, tracked)) {
 
                             api.logging().logToOutput(
                                 "[INFO] Целевой запрос сохранен: " +
@@ -418,6 +633,7 @@ class MyExtension : BurpExtension {
                         responseReceived.initiatingRequest()
 
                     if (
+                        request.isInScope() &&
                         !isRealtimeTransportUrl(request.url()) &&
                         responseReceived.statusCode().toInt() in 200..299
                     ) {
@@ -462,9 +678,11 @@ class MyExtension : BurpExtension {
                 }
 
             var failureMessage: String? = null
+            var templateVersion = ""
 
             val available = try {
-                val process = ProcessBuilder(
+                // Проверяем исполняемый файл.
+                val versionProcess = ProcessBuilder(
                     nucleiPath,
                     "-version"
                 )
@@ -472,20 +690,127 @@ class MyExtension : BurpExtension {
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .start()
 
-                if (!process.waitFor(5, TimeUnit.SECONDS)) {
-                    process.destroyForcibly()
-                    failureMessage = "Превышено время ожидания проверки"
+                val versionFinished = versionProcess.waitFor(
+                    5,
+                    TimeUnit.SECONDS
+                )
+
+                if (!versionFinished) {
+                    versionProcess.destroyForcibly()
+                    versionProcess.waitFor(2, TimeUnit.SECONDS)
+
+                    failureMessage =
+                        "Таймаут проверки исполняемого файла"
+
                     false
+
+                } else if (versionProcess.exitValue() != 0) {
+                    failureMessage =
+                        "Nuclei завершился с кодом ${versionProcess.exitValue()}"
+
+                    false
+
                 } else {
-                    process.exitValue() == 0
+                    // Проверяем версию шаблонов без перечисления всей коллекции.
+                    val templateOutput = File.createTempFile(
+                        "autoscan_nuclei_version_",
+                        ".txt"
+                    )
+
+                    try {
+                        restrictTempFilePermissions(templateOutput)
+
+                        val templateProcess = ProcessBuilder(
+                            nucleiPath,
+                            "-tv",
+                            "-duc",
+                            "-no-color"
+                        )
+                            .redirectErrorStream(true)
+                            .redirectOutput(templateOutput)
+                            .start()
+
+                        val templateFinished = templateProcess.waitFor(
+                            10,
+                            TimeUnit.SECONDS
+                        )
+
+                        if (!templateFinished) {
+                            templateProcess.destroy()
+
+                            if (!templateProcess.waitFor(
+                                    2,
+                                    TimeUnit.SECONDS
+                                )
+                            ) {
+                                templateProcess.destroyForcibly()
+                                templateProcess.waitFor(
+                                    2,
+                                    TimeUnit.SECONDS
+                                )
+                            }
+
+                            failureMessage =
+                                "Таймаут проверки версии шаблонов"
+
+                            false
+
+                        } else if (templateProcess.exitValue() != 0) {
+                            failureMessage =
+                                "Ошибка проверки версии шаблонов: " +
+                                        "exit code ${templateProcess.exitValue()}"
+
+                            false
+
+                        } else {
+                            val output = templateOutput.readText()
+
+                            val match = Regex(
+                                """Public nuclei-templates version:\s*([^\s(]+)""",
+                                RegexOption.IGNORE_CASE
+                            ).find(output)
+
+                            templateVersion =
+                                match?.groupValues?.getOrNull(1).orEmpty()
+
+                            val versionKnown =
+                                templateVersion.isNotBlank() &&
+                                        !templateVersion.equals(
+                                            "unknown",
+                                            ignoreCase = true
+                                        ) &&
+                                        !templateVersion.equals(
+                                            "(unknown)",
+                                            ignoreCase = true
+                                        )
+
+                            if (!versionKnown) {
+                                failureMessage =
+                                    "Версия nuclei-templates неизвестна. " +
+                                            "Проверьте каталог шаблонов."
+
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                    } finally {
+                        runCatching {
+                            templateOutput.delete()
+                        }
+                    }
                 }
+
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
+
                 failureMessage = "Проверка прервана"
                 false
+
             } catch (e: Exception) {
                 failureMessage =
                     e.message ?: e.javaClass.simpleName
+
                 false
             }
 
@@ -495,15 +820,18 @@ class MyExtension : BurpExtension {
 
             ScannerConfig.isNucleiAvailable = available
 
-            if (!available) {
+            if (available) {
                 api.logging().logToOutput(
-                    "[NUCLEI] Проверка не пройдена: " +
-                            (failureMessage ?: "путь или запуск недоступен") +
-                            ". Путь: $nucleiPath"
+                    "[NUCLEI] Исполняемый файл доступен: $nucleiPath"
+                )
+
+                api.logging().logToOutput(
+                    "[NUCLEI] Версия шаблонов: $templateVersion"
                 )
             } else {
                 api.logging().logToOutput(
-                    "[NUCLEI] Исполняемый файл доступен: $nucleiPath"
+                    "[NUCLEI] Preflight не пройден: " +
+                            (failureMessage ?: "неизвестная ошибка")
                 )
             }
 
@@ -532,7 +860,7 @@ class MyExtension : BurpExtension {
 
                     if (idleRounds >= 2) {
                         dashboard.finalizeScanStatus(
-                            trackedRequests.size
+                            totalTrackedRequests.get()
                         )
 
                         hadActiveSessions = false
@@ -675,15 +1003,25 @@ class MyExtension : BurpExtension {
             }
             .sorted()
 
-        val material = when {
-            sessionCookies.isNotEmpty() ->
+        val materialParts = mutableListOf<String>()
+
+        if (sessionCookies.isNotEmpty()) {
+            materialParts.add(
                 "cookie:${sessionCookies.joinToString(";")}"
-
-            authorization.isNotBlank() ->
-                "authorization:${authorization.trim()}"
-
-            else -> return null
+            )
         }
+
+        if (authorization.isNotBlank()) {
+            materialParts.add(
+                "authorization:${authorization.trim()}"
+            )
+        }
+
+        if (materialParts.isEmpty()) {
+            return null
+        }
+
+        val material = materialParts.joinToString("|")
 
         val bytes = MessageDigest.getInstance("SHA-256")
             .digest(
@@ -798,7 +1136,8 @@ class MyExtension : BurpExtension {
                                     listOf(
                                         "user",
                                         "account",
-                                        "profile"
+                                        "profile",
+                                        "data"
                                     ).any {
                                         path.contains(
                                             it,
@@ -869,22 +1208,77 @@ class MyExtension : BurpExtension {
             extractJwtIdentityMarkers(request)
 
         synchronized(profileCaptureLock) {
-            val currentProfiles =
-                ScannerConfig.testAuthProfiles
+            var currentProfiles = ScannerConfig.testAuthProfiles
+
+            var sameOriginProfiles =
+                currentProfiles.filter { it.origin == origin }
+
+// Оставляем только первые два профиля для этого origin.
+            if (sameOriginProfiles.size > MAX_AUTH_PROFILES_PER_ORIGIN) {
+                val retainedProfiles =
+                    sameOriginProfiles.take(MAX_AUTH_PROFILES_PER_ORIGIN)
+
+                val retainedIds =
+                    retainedProfiles.map { it.id }.toSet()
+
+                val removedCount =
+                    sameOriginProfiles.size - retainedProfiles.size
+
+                currentProfiles = currentProfiles.filter { profile ->
+                    profile.origin != origin || profile.id in retainedIds
+                }
+
+                ScannerConfig.testAuthProfiles = currentProfiles
+                sameOriginProfiles = retainedProfiles
+
+                api.logging().logToOutput(
+                    "[SESSION-CAPTURE] Удалено лишних профилей: $removedCount | " +
+                            "Оставлено: $MAX_AUTH_PROFILES_PER_ORIGIN | Origin: $origin"
+                )
+            }
 
             // Тот же пользователь с обновившимся JWT.
+            // Сопоставляем профили по набору идентификаторов,
+// а не по случайному совпадению одного значения.
+            val incomingMarkers = jwtMarkers
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+                .toSet()
+
             val identityMatch =
                 currentProfiles.firstOrNull { profile ->
-                    profile.origin == origin &&
-                            jwtMarkers.isNotEmpty() &&
-                            profile.identityMarkers.any { existing ->
-                                jwtMarkers.any {
-                                    existing.equals(
-                                        it,
-                                        ignoreCase = true
-                                    )
-                                }
-                            }
+
+                    if (
+                        profile.origin != origin ||
+                        incomingMarkers.isEmpty()
+                    ) {
+                        false
+                    } else {
+                        val existingMarkers =
+                            profile.identityMarkers
+                                .map { it.trim().lowercase() }
+                                .filter { it.isNotBlank() }
+                                .toSet()
+
+                        val commonMarkers =
+                            existingMarkers.intersect(incomingMarkers)
+
+                        existingMarkers.isNotEmpty() &&
+                                (
+                                        existingMarkers == incomingMarkers ||
+                                                (
+                                                        commonMarkers.size >= 2 &&
+                                                                (
+                                                                        existingMarkers.containsAll(
+                                                                            incomingMarkers
+                                                                        ) ||
+                                                                                incomingMarkers.containsAll(
+                                                                                    existingMarkers
+                                                                                )
+                                                                        )
+                                                        )
+                                        )
+                    }
                 }
 
             if (identityMatch != null) {
@@ -943,18 +1337,12 @@ class MyExtension : BurpExtension {
                 return updated
             }
 
-            val sameOriginProfiles =
-                currentProfiles.filter {
-                    it.origin == origin
-                }
-
-            // Временные сессии допускаются, потому что токены могут
-            // обновляться до получения идентификатора пользователя.
-            if (sameOriginProfiles.size >= 12) {
+            // На одном origin используем не более двух профилей.
+            if (sameOriginProfiles.size >= MAX_AUTH_PROFILES_PER_ORIGIN) {
                 if (profileCaptureLimitLogged.add(origin)) {
                     api.logging().logToOutput(
-                        "[SESSION-CAPTURE] Достигнут лимит временных " +
-                                "сессий для $origin"
+                        "[SESSION-CAPTURE] Достигнут лимит двух аккаунтов. " +
+                                "Новая сессия не добавлена: $origin"
                     )
                 }
 
@@ -964,8 +1352,7 @@ class MyExtension : BurpExtension {
             val label = when (sameOriginProfiles.size) {
                 0 -> "A"
                 1 -> "B"
-                2 -> "C"
-                else -> "S${sameOriginProfiles.size + 1}"
+                else -> return null
             }
 
             val profile = TestAuthProfile(
@@ -1569,8 +1956,224 @@ class MyExtension : BurpExtension {
     private fun sendRequest(
         api: MontoyaApi,
         request: HttpRequest
-    ): HttpResponse =
-        api.http().sendRequest(request).response()
+    ): HttpResponse {
+
+        // Повторная проверка непосредственно перед отправкой.
+        check(request.isInScope()) {
+            "Отправка отменена: URL вне Burp Scope"
+        }
+
+        return api.http()
+            .sendRequest(
+                request,
+                RequestOptions.requestOptions()
+                    .withRedirectionMode(
+                        RedirectionMode.IN_SCOPE
+                    )
+            )
+            .response()
+    }
+
+    private data class PrometheusVerificationResult(
+        val confirmed: Boolean,
+        val details: String,
+        val evidence: HttpRequestResponse? = null
+    )
+
+    private fun verifyUnauthenticatedPrometheusMetrics(
+        api: MontoyaApi,
+        sourceRequest: HttpRequest,
+        matchedAt: String
+    ): PrometheusVerificationResult {
+
+        val sourceOrigin =
+            requestOrigin(sourceRequest.url())
+
+        val targetOrigin =
+            requestOrigin(matchedAt)
+
+        if (
+            sourceOrigin == null ||
+            targetOrigin == null ||
+            sourceOrigin != targetOrigin
+        ) {
+            return PrometheusVerificationResult(
+                confirmed = false,
+                details = "Unauthenticated verification: skipped (origin mismatch)"
+            )
+        }
+
+        return try {
+            // Создаём новый GET без переноса сессионных заголовков.
+            val probeRequest =
+                HttpRequest.httpRequestFromUrl(matchedAt)
+                    .withHeader("Cache-Control", "no-cache")
+                    .withHeader("Pragma", "no-cache")
+
+            if (!probeRequest.isInScope()) {
+                return PrometheusVerificationResult(
+                    confirmed = false,
+                    details = "Unauthenticated verification: skipped (outside Burp Scope)"
+                )
+            }
+
+            val authenticationHeaders =
+                probeRequest.headers().filter { header ->
+                    header.name().equals("Cookie", ignoreCase = true) ||
+                            header.name().equals(
+                                "Authorization",
+                                ignoreCase = true
+                            ) ||
+                            header.name().equals(
+                                "Proxy-Authorization",
+                                ignoreCase = true
+                            )
+                }
+
+            if (authenticationHeaders.isNotEmpty()) {
+                return PrometheusVerificationResult(
+                    confirmed = false,
+                    details = "Unauthenticated verification: aborted (auth header present)"
+                )
+
+            }
+
+            val response = sendRequest(
+                api,
+                probeRequest
+            )
+
+            val statusCode =
+                response.statusCode().toInt()
+
+            val contentType =
+                response.headerValue("Content-Type")
+                    ?.substringBefore(";")
+                    ?.trim()
+                    ?: "unknown"
+
+            val body =
+                response.bodyToString()
+
+            val lines =
+                body.lineSequence()
+                    .map { it.trim() }
+                    .toList()
+
+            val hasHelpMetadata =
+                lines.any {
+                    it.startsWith("# HELP ")
+                }
+
+            val hasTypeMetadata =
+                lines.any {
+                    it.startsWith("# TYPE ")
+                }
+
+            val prometheusFormatDetected =
+                hasHelpMetadata && hasTypeMetadata
+
+            val confirmed =
+                statusCode in 200..299 &&
+                        prometheusFormatDetected
+
+            val metricFamilies =
+                lines
+                    .filter { it.startsWith("# HELP ") }
+                    .map {
+                        it.removePrefix("# HELP ")
+                            .substringBefore(" ")
+                    }
+                    .distinct()
+                    .take(10)
+
+            val details = buildString {
+                appendLine(
+                    "Unauthenticated verification: " +
+                            if (confirmed) "CONFIRMED" else "NOT CONFIRMED"
+                )
+
+                appendLine("Probe: GET $matchedAt")
+                appendLine("HTTP status: $statusCode")
+                appendLine("Content-Type: $contentType")
+                appendLine("Authentication headers: absent")
+
+                appendLine(
+                    "Prometheus format: " +
+                            if (prometheusFormatDetected) {
+                                "detected"
+                            } else {
+                                "not detected"
+                            }
+                )
+
+                if (metricFamilies.isNotEmpty()) {
+                    appendLine()
+                    appendLine("Exposed metric families:")
+
+                    metricFamilies.forEach {
+                        appendLine("- $it")
+                    }
+                }
+
+                appendLine()
+
+                if (confirmed) {
+                    appendLine(
+                        "The endpoint returned Prometheus metrics " +
+                                "without authentication."
+                    )
+
+                    appendLine(
+                        "Impact: disclosure of application runtime, " +
+                                "infrastructure and aggregated business metrics."
+                    )
+
+                    appendLine(
+                        "Recommendation: restrict access to trusted " +
+                                "monitoring systems or require authentication."
+                    )
+                } else {
+                    appendLine(
+                        "The Nuclei match was not independently " +
+                                "confirmed without authentication."
+                    )
+                }
+            }.trimEnd()
+
+            val safeResponse =
+                if (
+                    response.headers().any {
+                        it.name().equals("Set-Cookie", ignoreCase = true)
+                    }
+                ) {
+                    response
+                        .withRemovedHeader("Set-Cookie")
+                        .withAddedHeader("Set-Cookie", "[REDACTED]")
+                } else {
+                    response
+                }
+
+            val evidence =
+                HttpRequestResponse.httpRequestResponse(
+                    probeRequest,
+                    safeResponse
+                )
+
+            PrometheusVerificationResult(
+                confirmed = confirmed,
+                details = details,
+                evidence = evidence.takeIf { confirmed }
+            )
+
+        } catch (e: Exception) {
+            PrometheusVerificationResult(
+                confirmed = false,
+                details = "Unauthenticated verification failed: " +
+                        e.javaClass.simpleName
+            )
+        }
+    }
 
     private fun applyProfileCredentials(
         original: HttpRequest,
@@ -1742,6 +2345,7 @@ class MyExtension : BurpExtension {
             profileName = profile.displayName,
             url = request.url(),
             statusCode = response.statusCode().toInt(),
+            response = response,
             contentType = contentType,
             ownershipFields = collectOwnershipFields(body),
             resourceIdentifiers = collectJsonScalarFields(
@@ -1821,6 +2425,172 @@ class MyExtension : BurpExtension {
         return hasPathIdentifier || hasQueryIdentifier
     }
 
+    private fun publishCrossAccountIssue(
+        api: MontoyaApi,
+        tracked: TrackedRequest,
+        owner: ProfileResourceSnapshot,
+        accessor: ProfileResourceSnapshot,
+        confirmedPath: String
+    ) {
+        val issueName =
+            "Insecure Direct Object Reference (IDOR) - Cross-account access"
+
+        val issueKey = listOf(
+            tracked.method.uppercase(),
+            tracked.url.substringBefore("#"),
+            owner.profileId,
+            accessor.profileId
+        ).joinToString("|")
+
+        if (!publishedBurpIssueKeys.add(issueKey)) {
+            return
+        }
+
+        try {
+            val existingIssue = api.siteMap().issues().any { issue ->
+                issue.name() == issueName &&
+                        issue.baseUrl().equals(
+                            tracked.url,
+                            ignoreCase = true
+                        ) &&
+                        issue.detail().contains(
+                            "Resource owner profile: ${owner.profileName}"
+                        ) &&
+                        issue.detail().contains(
+                            "Accessing profile: ${accessor.profileName}"
+                        )
+            }
+
+            if (existingIssue) {
+                api.logging().logToOutput(
+                    "[BURP-ISSUE] Уже зарегистрировано: ${tracked.url}"
+                )
+                return
+            }
+
+            fun redactRequest(source: HttpRequest): HttpRequest {
+                var result = source
+
+                val sensitiveHeaders = listOf(
+                    "Cookie",
+                    "Authorization",
+                    "Proxy-Authorization"
+                )
+
+                for (headerName in sensitiveHeaders) {
+                    val exists = result.headers().any {
+                        it.name().equals(
+                            headerName,
+                            ignoreCase = true
+                        )
+                    }
+
+                    if (exists) {
+                        result = result
+                            .withRemovedHeader(headerName)
+                            .withHeader(headerName, "[REDACTED]")
+                    }
+                }
+
+                return result
+            }
+
+            fun redactResponse(source: HttpResponse): HttpResponse {
+                val hasSetCookie = source.headers().any {
+                    it.name().equals(
+                        "Set-Cookie",
+                        ignoreCase = true
+                    )
+                }
+
+                return if (hasSetCookie) {
+                    source
+                        .withRemovedHeader("Set-Cookie")
+                        .withAddedHeader("Set-Cookie", "[REDACTED]")
+                } else {
+                    source
+                }
+            }
+
+            val evidence = listOf(
+                HttpRequestResponse.httpRequestResponse(
+                    redactRequest(owner.request),
+                    redactResponse(owner.response)
+                ),
+                HttpRequestResponse.httpRequestResponse(
+                    redactRequest(accessor.request),
+                    redactResponse(accessor.response)
+                )
+            )
+
+            val detail = buildString {
+                appendLine("Confirmed cross-account IDOR.")
+                appendLine()
+                appendLine("URL: ${tracked.url}")
+                appendLine("Method: ${tracked.method}")
+                appendLine("Resource owner profile: ${owner.profileName}")
+                appendLine("Accessing profile: ${accessor.profileName}")
+                appendLine("HTTP status: ${accessor.statusCode}")
+                appendLine("Ownership field: $confirmedPath")
+                appendLine()
+                appendLine(
+                    "The accessing profile received the ownership marker " +
+                            "observed in the resource owner's response."
+                )
+                appendLine()
+                appendLine(
+                    "Evidence contains both the owner's response and " +
+                            "the cross-account response."
+                )
+                appendLine(
+                    "Authentication headers and Set-Cookie values " +
+                            "were redacted in the stored evidence."
+                )
+            }.trimEnd()
+
+            val issue = AuditIssue.auditIssue(
+                issueName,
+                detail,
+                """
+                Enforce server-side authorization for every resource access.
+                Verify that the authenticated principal owns the requested
+                object or has an explicitly granted permission to access it.
+                Do not rely solely on client-supplied resource identifiers.
+            """.trimIndent(),
+                tracked.url,
+                AuditIssueSeverity.HIGH,
+                AuditIssueConfidence.CERTAIN,
+                """
+                A user authenticated as one profile received a resource
+                ownership marker belonging to another authenticated profile.
+                Both profile responses and resource identifiers were compared.
+            """.trimIndent(),
+                """
+                Implement object-level authorization on the server for every
+                read and write operation. Add regression tests that verify
+                cross-account access is rejected.
+            """.trimIndent(),
+                AuditIssueSeverity.HIGH,
+                evidence
+            )
+
+            api.siteMap().add(issue)
+
+            api.logging().logToOutput(
+                "[BURP-ISSUE] Зарегистрировано: " +
+                        "[$issueName] ${tracked.url}"
+            )
+
+        } catch (e: Exception) {
+            publishedBurpIssueKeys.remove(issueKey)
+
+            api.logging().logToOutput(
+                "[BURP-ISSUE] Ошибка регистрации: " +
+                        "${e.javaClass.simpleName}"
+            )
+        }
+    }
+
     private fun addCrossAccountFinding(
         api: MontoyaApi,
         tracked: TrackedRequest,
@@ -1850,7 +2620,8 @@ class MyExtension : BurpExtension {
             )
 
             appendLine("URL: ${tracked.url}")
-            appendLine("Method: GET")
+            appendLine("Method: ${tracked.method}")
+
             if (confirmed) {
                 appendLine("Resource owner profile: ${owner.profileName}")
             } else {
@@ -1859,6 +2630,7 @@ class MyExtension : BurpExtension {
                             "(ownership not conclusively established)"
                 )
             }
+
             appendLine("Accessing profile: ${accessor.profileName}")
             appendLine("HTTP status: ${accessor.statusCode}")
 
@@ -1879,9 +2651,7 @@ class MyExtension : BurpExtension {
                 )
             }
 
-            appendLine(
-                "Sensitive data match: $sharedSensitiveData"
-            )
+            appendLine("Sensitive data match: $sharedSensitiveData")
         }.trimEnd()
 
         dashboard.addFinding(
@@ -1891,6 +2661,7 @@ class MyExtension : BurpExtension {
                 severity = severity,
                 details = details,
                 request = accessor.request,
+                response = accessor.response,
                 successfulVectors = listOf(vector),
                 statusCode = accessor.statusCode,
                 responseDiff = null,
@@ -1899,58 +2670,361 @@ class MyExtension : BurpExtension {
             )
         )
 
+        if (confirmedPath != null) {
+            publishCrossAccountIssue(
+                api = api,
+                tracked = tracked,
+                owner = owner,
+                accessor = accessor,
+                confirmedPath = confirmedPath
+            )
+        }
+
         api.logging().logToOutput(
             "[IDOR-CROSS-ACCOUNT] $findingType | " +
-                    "Owner: ${owner.profileId} | " +
-                    "Accessor: ${accessor.profileId} | " +
+                    "Owner: ${owner.profileName} | " +
+                    "Accessor: ${accessor.profileName} | " +
                     "URL: ${tracked.url}"
         )
+    }
+
+    private fun crossAccountRequestKey(
+        tracked: TrackedRequest
+    ): String {
+        return "${tracked.method.uppercase()} ${tracked.url.substringBefore("#")}"
+    }
+
+    private fun crossAccountProfileState(
+        origin: String
+    ): String? {
+        val profiles = synchronized(profileCaptureLock) {
+            ScannerConfig.testAuthProfiles
+                .filter {
+                    it.origin == origin && it.isConfigured
+                }
+                .take(MAX_AUTH_PROFILES_PER_ORIGIN)
+        }
+
+        if (profiles.size < 2) {
+            return null
+        }
+
+        val state = profiles
+            .sortedBy { it.id }
+            .joinToString("||") { profile ->
+                val markers = profile.identityMarkers
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotBlank() }
+                    .sorted()
+
+                "${profile.id}:${profile.sessionFingerprint}:" +
+                        markers.joinToString(",")
+            }
+
+        return MessageDigest.getInstance("SHA-256")
+            .digest(state.toByteArray(Charsets.UTF_8))
+            .joinToString("") {
+                "%02x".format(it.toInt() and 0xff)
+            }
+    }
+
+    private fun runCrossAccountCheck(
+        api: MontoyaApi,
+        tracked: TrackedRequest,
+        requestTemplate: HttpRequest
+    ) {
+        if (
+            !ScannerConfig.crossAccountIdorEnabled ||
+            !isCrossAccountCandidate(tracked)
+        ) {
+            return
+        }
+
+        val origin = requestOrigin(tracked.url)
+
+        val profileState = origin?.let {
+            crossAccountProfileState(it)
+        }
+
+        if (profileState == null) {
+            testCrossAccountAccess(
+                api = api,
+                tracked = tracked,
+                requestTemplate = requestTemplate
+            )
+            return
+        }
+
+        val requestKey = crossAccountRequestKey(tracked)
+
+        if (
+            crossAccountCompletedStates[requestKey] == profileState
+        ) {
+            return
+        }
+
+        if (!crossAccountInFlightKeys.add(requestKey)) {
+            return
+        }
+
+        try {
+            when (
+                testCrossAccountAccess(
+                    api = api,
+                    tracked = tracked,
+                    requestTemplate = requestTemplate
+                )
+            ) {
+                CrossAccountCheckResult.COMPLETED -> {
+                    val currentState = origin?.let {
+                        crossAccountProfileState(it)
+                    }
+
+                    if (currentState == profileState) {
+                        crossAccountCompletedStates[requestKey] =
+                            profileState
+                    }
+                }
+
+                CrossAccountCheckResult.RETRYABLE -> {
+                    api.logging().logToOutput(
+                        "[IDOR-CROSS-ACCOUNT] Проверка не завершена. " +
+                                "Повтор разрешён при следующем запросе: " +
+                                tracked.url
+                    )
+                }
+
+                CrossAccountCheckResult.SKIPPED -> Unit
+            }
+        } catch (e: Exception) {
+            api.logging().logToOutput(
+                "[IDOR-CROSS-ACCOUNT] Ошибка проверки: " +
+                        "${tracked.url} | ${e.javaClass.simpleName}"
+            )
+        } finally {
+            crossAccountInFlightKeys.remove(requestKey)
+        }
+    }
+
+    private fun scheduleCrossAccountReplay(
+        api: MontoyaApi,
+        origin: String
+    ) {
+        val candidates = trackedRequests
+            .filter { request ->
+                requestOrigin(request.url) == origin &&
+                        isCrossAccountCandidate(request)
+            }
+            .distinctBy { request ->
+                crossAccountRequestKey(request)
+            }
+
+        for (tracked in candidates) {
+            val replayKey = crossAccountRequestKey(tracked)
+
+            if (!crossAccountReplayQueuedKeys.add(replayKey)) {
+                continue
+            }
+
+            val sessionKey =
+                "cross-account-replay:$replayKey:${System.nanoTime()}"
+
+            val latch = CountDownLatch(1)
+            activeSessions[sessionKey] = latch
+
+            val activeCount = activeScanCount.incrementAndGet()
+            dashboard.updateQueueSize(activeCount)
+
+            try {
+                idorExecutor.execute {
+                    try {
+                        if (!tracked.originalRequest.isInScope()) {
+                            return@execute
+                        }
+
+                        val cleanRequest =
+                            tracked.originalRequest
+                                .withRemovedHeader("If-None-Match")
+                                .withRemovedHeader("If-Modified-Since")
+                                .withUpdatedHeader("Cache-Control", "no-cache")
+
+                        api.logging().logToOutput(
+                            "[IDOR-CROSS-ACCOUNT] Повторная проверка " +
+                                    "после захвата второго профиля: ${tracked.url}"
+                        )
+
+                        runCrossAccountCheck(
+                            api = api,
+                            tracked = tracked,
+                            requestTemplate = cleanRequest
+                        )
+                    } catch (e: Exception) {
+                        api.logging().logToOutput(
+                            "[IDOR-CROSS-ACCOUNT] Ошибка повторной проверки: " +
+                                    "${tracked.url} | ${e.javaClass.simpleName}"
+                        )
+                    } finally {
+                        crossAccountReplayQueuedKeys.remove(replayKey)
+
+                        activeSessions.remove(sessionKey)
+
+                        val remaining =
+                            activeScanCount.decrementAndGet().coerceAtLeast(0)
+
+                        dashboard.updateQueueSize(remaining)
+                        latch.countDown()
+                    }
+                }
+            } catch (e: RejectedExecutionException) {
+                crossAccountReplayQueuedKeys.remove(replayKey)
+                activeSessions.remove(sessionKey)
+
+                val remaining =
+                    activeScanCount.decrementAndGet().coerceAtLeast(0)
+
+                dashboard.updateQueueSize(remaining)
+                latch.countDown()
+
+                api.logging().logToOutput(
+                    "[IDOR-CROSS-ACCOUNT] Очередь заполнена: ${tracked.url}"
+                )
+            }
+        }
     }
 
     private fun testCrossAccountAccess(
         api: MontoyaApi,
         tracked: TrackedRequest,
         requestTemplate: HttpRequest
-    ) {
+    ): CrossAccountCheckResult {
         if (!ScannerConfig.crossAccountIdorEnabled) {
-            return
+            return CrossAccountCheckResult.SKIPPED
+        }
+
+        if (!requestTemplate.isInScope()) {
+            api.logging().logToOutput(
+                "[SCOPE] Cross-Account проверка пропущена: " +
+                        "URL вне Burp Scope: ${tracked.url}"
+            )
+            return CrossAccountCheckResult.SKIPPED
         }
 
         if (!isCrossAccountCandidate(tracked)) {
-            return
+            return CrossAccountCheckResult.SKIPPED
         }
 
         val targetOrigin =
             requestOrigin(tracked.url)
-                ?: return
+                ?: return CrossAccountCheckResult.SKIPPED
 
         val profiles =
-            ScannerConfig.testAuthProfiles
-                .toList()
-                .filter { profile ->
-                    profile.origin == targetOrigin &&
-                            profile.isConfigured
+            synchronized(profileCaptureLock) {
+                val current =
+                    ScannerConfig.testAuthProfiles
+
+                val originProfiles =
+                    current.filter {
+                        it.origin == targetOrigin
+                    }
+
+                val retained =
+                    originProfiles.take(MAX_AUTH_PROFILES_PER_ORIGIN)
+
+                if (originProfiles.size > retained.size) {
+                    val retainedIds =
+                        retained.map { it.id }.toSet()
+
+                    ScannerConfig.testAuthProfiles =
+                        current.filter {
+                            it.origin != targetOrigin ||
+                                    it.id in retainedIds
+                        }
+
+                    api.logging().logToOutput(
+                        "[SESSION-CAPTURE] Удалены лишние профили перед Cross-Account: " +
+                                "${originProfiles.size - retained.size}"
+                    )
                 }
+
+                retained.filter { it.isConfigured }
+            }
 
         if (profiles.size < 2) {
             api.logging().logToOutput(
                 "[IDOR-CROSS-ACCOUNT] Проверка пропущена: " +
                         "недостаточно настроенных профилей."
             )
-            return
+            return CrossAccountCheckResult.SKIPPED
         }
 
         val snapshots =
             mutableListOf<ProfileResourceSnapshot>()
 
+        var retryableFailure = false
+
         for (profile in profiles) {
             try {
-                val profileRequest =
-                    applyProfileCredentials(
-                        requestTemplate,
-                        profile
-                    )
+                val profileRequest = applyProfileCredentials(
+                    requestTemplate,
+                    profile
+                )
 
+                if (!profileRequest.isInScope()) {
+                    api.logging().logToOutput(
+                        "[SCOPE] Запрос профиля пропущен: " +
+                                "${profile.displayName} | ${tracked.url}"
+                    )
+                    continue
+                }
+
+                // Проверяем, что в запросе присутствуют только
+                // учётные данные выбранного профиля.
+                val actualCookieHeaders = profileRequest.headers()
+                    .filter {
+                        it.name().equals("Cookie", ignoreCase = true)
+                    }
+                    .map { it.value() }
+
+                val actualAuthorizationHeaders = profileRequest.headers()
+                    .filter {
+                        it.name().equals("Authorization", ignoreCase = true)
+                    }
+                    .map { it.value() }
+
+                val expectedCookieHeaders =
+                    if (profile.cookie.isBlank()) {
+                        emptyList()
+                    } else {
+                        listOf(profile.cookie)
+                    }
+
+                val expectedAuthorizationHeaders =
+                    if (profile.authorization.isBlank()) {
+                        emptyList()
+                    } else {
+                        listOf(profile.authorization)
+                    }
+
+                val cookieMatches =
+                    actualCookieHeaders == expectedCookieHeaders
+
+                val authorizationMatches =
+                    actualAuthorizationHeaders == expectedAuthorizationHeaders
+
+                // Не отправляем запрос, если заголовки не совпали.
+                if (!cookieMatches || !authorizationMatches) {
+                    retryableFailure = true
+
+                    api.logging().logToOutput(
+                        "[CROSS-AUTH-DIAG] Профиль " +
+                                "${profile.displayName} пропущен: " +
+                                "Cookie exact match=$cookieMatches | " +
+                                "Authorization exact match=$authorizationMatches"
+                    )
+                    continue
+                }
+
+                // Отправляем запрос с проверенными заголовками.
                 val response = sendRequest(
                     api,
                     profileRequest
@@ -1958,49 +3032,45 @@ class MyExtension : BurpExtension {
 
                 val body = response.bodyToString()
 
-                val authorizationToken = profile.authorization
-                    .trim()
-                    .replace(
-                        Regex("^Bearer\\s+", RegexOption.IGNORE_CASE),
-                        ""
-                    )
-                    .trim()
+                val responseContentType =
+                    response.headerValue("Content-Type")
+                        .substringBefore(";")
+                        .trim()
 
-                val cookieToken = profile.cookie
-                    .split(";")
-                    .firstOrNull {
-                        it.substringBefore("=")
-                            .trim()
-                            .equals("token", ignoreCase = true)
-                    }
-                    ?.substringAfter("=")
-                    ?.trim()
-                    .orEmpty()
-
-                val credentialsMatch =
-                    authorizationToken.isNotBlank() &&
-                            cookieToken.isNotBlank() &&
-                            authorizationToken == cookieToken
-
-                val bodyHint = body
-                    .take(180)
-                    .replace(Regex("[\\r\\n]+"), " ")
-                    .replace(
-                        Regex("""eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"""),
-                        "[JWT]"
-                    )
-
+                // Не записываем содержимое ответа и значения токенов в лог.
                 api.logging().logToOutput(
                     "[CROSS-AUTH-DIAG] " +
                             "Profile: ${profile.displayName} | " +
-                            "Bearer present: ${authorizationToken.isNotBlank()} | " +
-                            "Cookie token present: ${cookieToken.isNotBlank()} | " +
-                            "Credentials match: $credentialsMatch | " +
+                            "Authorization configured: " +
+                            "${profile.authorization.isNotBlank()} | " +
+                            "Cookie configured: ${profile.cookie.isNotBlank()} | " +
+                            "Credentials exact match: true | " +
                             "HTTP: ${response.statusCode()} | " +
-                            "Response: $bodyHint" +
-                            "Request Authorization present: | " +
-                            "${!profileRequest.headerValue("Authorization").isNullOrBlank()}"
+                            "Content-Type: $responseContentType | " +
+                            "Response bytes: " +
+                            "${body.toByteArray(Charsets.UTF_8).size}"
                 )
+
+                // Не используем ответ 401 для снимка,
+                // но сохраняем профиль для следующих запросов.
+                val responseStatus = response.statusCode().toInt()
+
+                if (
+                    responseStatus == 401 ||
+                    responseStatus == 408 ||
+                    responseStatus == 425 ||
+                    responseStatus == 429 ||
+                    responseStatus in 500..599
+                ) {
+                    retryableFailure = true
+
+                    api.logging().logToOutput(
+                        "[IDOR-CROSS-ACCOUNT] Временный ответ профиля: " +
+                                "${profile.displayName} | HTTP $responseStatus. " +
+                                "Повтор разрешён."
+                    )
+                    continue
+                }
 
                 if (!isJsonResponse(response, body)) {
                     continue
@@ -2014,7 +3084,10 @@ class MyExtension : BurpExtension {
                         body = body
                     )
                 )
+
             } catch (e: Exception) {
+                retryableFailure = true
+
                 api.logging().logToOutput(
                     "[IDOR-CROSS-ACCOUNT] Ошибка запроса профиля " +
                             "${profile.displayName}: " +
@@ -2023,8 +3096,14 @@ class MyExtension : BurpExtension {
             }
         }
 
+
+
         if (snapshots.size < 2) {
-            return
+            return if (retryableFailure) {
+                CrossAccountCheckResult.RETRYABLE
+            } else {
+                CrossAccountCheckResult.COMPLETED
+            }
         }
 
         val snapshotSummary = snapshots.joinToString(" | ") { snapshot ->
@@ -2044,112 +3123,69 @@ class MyExtension : BurpExtension {
                     }
         )
 
-        val markerOwners =
-            profiles.flatMap { profile ->
-                profile.identityMarkers.map { marker ->
-                    marker.trim().lowercase() to profile.id
-                }
-            }
-                .filter { it.first.isNotBlank() }
-                .groupBy(
-                    keySelector = { it.first },
-                    valueTransform = { it.second }
-                )
-                .filterValues { owners ->
-                    owners.distinct().size == 1
-                }
-                .mapValues { (_, owners) ->
-                    owners.first()
-                }
-
         val successfulSnapshots =
             snapshots.filter {
                 it.statusCode in 200..299
             }
 
-        for (ownerSnapshot in successfulSnapshots) {
-            val ownOwnershipEvidence =
-                ownerSnapshot.ownershipFields
-                    .filterValues { value ->
-                        markerOwners[value.trim().lowercase()] ==
-                                ownerSnapshot.profileId
-                    }
-
-            for (accessorSnapshot in successfulSnapshots) {
-                if (
-                    accessorSnapshot.profileId ==
-                    ownerSnapshot.profileId
-                ) {
-                    continue
-                }
-
-                // Проверяем, что оба профиля получили один и тот же ресурс.
-                val sameResource =
-                    ownerSnapshot.resourceIdentifiers.any { (path, value) ->
-                        value.isNotBlank() &&
-                                accessorSnapshot.resourceIdentifiers[path]
-                                    ?.equals(
-                                        value,
-                                        ignoreCase = true
-                                    ) == true
-                    }
-
-                if (!sameResource) {
-                    continue
-                }
-
-                // Сравниваем значения чувствительных полей.
-                val sharedSensitiveData =
-                    ownerSnapshot.sensitiveFields.any { (path, value) ->
-                        value.isNotBlank() &&
-                                accessorSnapshot.sensitiveFields[path]
-                                    ?.equals(
-                                        value,
-                                        ignoreCase = true
-                                    ) == true
-                    }
-
-                // Подтверждение возможно только при совпадении ресурса
-                // и доказанного маркера его владельца.
-                val confirmedPath =
-                    ownOwnershipEvidence.entries
-                        .firstOrNull { (path, ownerMarker) ->
-                            accessorSnapshot.ownershipFields[path]
-                                ?.trim()
-                                ?.equals(
-                                    ownerMarker.trim(),
-                                    ignoreCase = true
-                                ) == true
-                        }
-                        ?.key
-
-                if (confirmedPath != null) {
-                    addCrossAccountFinding(
-                        api = api,
-                        tracked = tracked,
-                        owner = ownerSnapshot,
-                        accessor = accessorSnapshot,
-                        confirmedPath = confirmedPath,
-                        sharedSensitiveData = sharedSensitiveData
-                    )
-
-                    continue
-                }
-
-                // Если ресурс и чувствительные данные совпали,
-                // но владелец не установлен однозначно — только Potential.
-                if (sharedSensitiveData) {
-                    addCrossAccountFinding(
-                        api = api,
-                        tracked = tracked,
-                        owner = ownerSnapshot,
-                        accessor = accessorSnapshot,
-                        confirmedPath = null,
-                        sharedSensitiveData = true
-                    )
-                }
+        if (successfulSnapshots.size < 2) {
+            return if (retryableFailure) {
+                CrossAccountCheckResult.RETRYABLE
+            } else {
+                CrossAccountCheckResult.COMPLETED
             }
         }
+
+        // Для определения владельцев используем только профили,
+        // которые успешно получили JSON-ответ от ресурса.
+        val successfulProfileIds =
+            successfulSnapshots
+                .map { it.profileId }
+                .toSet()
+
+        val analyzerProfiles =
+            profiles.map { profile ->
+                CrossAccountIdorAnalyzer.ProfileIdentity(
+                    profileId = profile.id,
+                    identityMarkers = profile.identityMarkers
+                )
+            }
+
+        val analyzerSnapshots =
+            successfulSnapshots.map { snapshot ->
+                CrossAccountIdorAnalyzer.SnapshotEvidence(
+                    profileId = snapshot.profileId,
+                    ownershipFields = snapshot.ownershipFields,
+                    resourceIdentifiers = snapshot.resourceIdentifiers,
+                    sensitiveFields = snapshot.sensitiveFields
+                )
+            }
+
+        val decisions = CrossAccountIdorAnalyzer.analyze(
+            profiles = analyzerProfiles,
+            successfulProfileIds = successfulProfileIds,
+            snapshots = analyzerSnapshots
+        )
+
+        for (decision in decisions) {
+
+            val ownerSnapshot =
+                successfulSnapshots[decision.ownerSnapshotIndex]
+
+            val accessorSnapshot =
+                successfulSnapshots[decision.accessorSnapshotIndex]
+
+            addCrossAccountFinding(
+                api = api,
+                tracked = tracked,
+                owner = ownerSnapshot,
+                accessor = accessorSnapshot,
+                confirmedPath = decision.confirmedPath,
+                sharedSensitiveData = decision.sharedSensitiveData
+            )
+        }
+
+        return CrossAccountCheckResult.COMPLETED
     }
 
     // ================================================================
@@ -2817,19 +3853,29 @@ class MyExtension : BurpExtension {
             "${tracked.method} ${tracked.url}#${System.nanoTime()}"
 
         try {
-            val cleanOriginalRequest =
+
+            // Scope мог измениться, пока запрос ожидал в очереди.
+            if (!tracked.originalRequest.isInScope()) {
+                api.logging().logToOutput(
+                    "[SCOPE] IDOR-проверка отменена: " +
+                            "URL больше не входит в Burp Scope: " +
+                            tracked.url
+                )
+                return
+            }
+
+            var cleanOriginalRequest =
                 tracked.originalRequest
                     .withRemovedHeader("If-None-Match")
                     .withRemovedHeader("If-Modified-Since")
                     .withUpdatedHeader("Cache-Control", "no-cache")
 
-            val originalResponse =
-                sendRequest(
-                    api,
-                    cleanOriginalRequest
-                )
+            var originalResponse = sendRequest(
+                api,
+                cleanOriginalRequest
+            )
 
-            val baselineLeakDetected =
+            var baselineLeakDetected =
                 checkResponseForLeaks(
                     originalResponse.bodyToString(),
                     originalResponse.statusCode().toInt()
@@ -2839,13 +3885,151 @@ class MyExtension : BurpExtension {
 
             val originProfiles =
                 if (targetOrigin != null) {
-                    ScannerConfig.testAuthProfiles.filter { profile ->
-                        profile.origin == targetOrigin &&
-                                profile.isConfigured
-                    }
+                    ScannerConfig.testAuthProfiles
+                        .toList()
+                        .filter { profile ->
+                            profile.origin == targetOrigin &&
+                                    profile.isConfigured
+                        }
                 } else {
                     emptyList()
                 }
+
+            // При 401/403 пытаемся восстановить baseline
+            // только с профилем, однозначно соответствующим
+            // исходным JWT-маркерам запроса.
+            if (
+                originalResponse.statusCode().toInt() in setOf(401, 403)
+            ) {
+                val requestMarkers =
+                    extractJwtIdentityMarkers(cleanOriginalRequest)
+                        .map { it.trim().lowercase() }
+                        .filter { it.isNotBlank() }
+                        .toSet()
+
+                val matchingProfiles =
+                    if (requestMarkers.isEmpty()) {
+                        emptyList()
+                    } else {
+                        originProfiles.filter { profile ->
+                            val profileMarkers =
+                                profile.identityMarkers
+                                    .map { it.trim().lowercase() }
+                                    .filter { it.isNotBlank() }
+                                    .toSet()
+
+                            val commonMarkers =
+                                profileMarkers.intersect(requestMarkers)
+
+                            profileMarkers.isNotEmpty() &&
+                                    (
+                                            profileMarkers == requestMarkers ||
+                                                    (
+                                                            commonMarkers.size >= 2 &&
+                                                                    (
+                                                                            profileMarkers.containsAll(
+                                                                                requestMarkers
+                                                                            ) ||
+                                                                                    requestMarkers.containsAll(
+                                                                                        profileMarkers
+                                                                                    )
+                                                                            )
+                                                            )
+                                            )
+                        }
+                    }
+
+                if (matchingProfiles.size == 1) {
+                    val matchedProfile = matchingProfiles.single()
+
+                    val retryRequest = applyProfileCredentials(
+                        cleanOriginalRequest,
+                        matchedProfile
+                    )
+
+                    val actualCookieHeaders = retryRequest.headers()
+                        .filter {
+                            it.name().equals("Cookie", ignoreCase = true)
+                        }
+                        .map { it.value() }
+
+                    val actualAuthorizationHeaders = retryRequest.headers()
+                        .filter {
+                            it.name().equals(
+                                "Authorization",
+                                ignoreCase = true
+                            )
+                        }
+                        .map { it.value() }
+
+                    val expectedCookieHeaders =
+                        if (matchedProfile.cookie.isBlank()) {
+                            emptyList()
+                        } else {
+                            listOf(matchedProfile.cookie)
+                        }
+
+                    val expectedAuthorizationHeaders =
+                        if (matchedProfile.authorization.isBlank()) {
+                            emptyList()
+                        } else {
+                            listOf(matchedProfile.authorization)
+                        }
+
+                    val credentialsMatch =
+                        actualCookieHeaders == expectedCookieHeaders &&
+                                actualAuthorizationHeaders ==
+                                expectedAuthorizationHeaders
+
+                    if (
+                        retryRequest.isInScope() &&
+                        credentialsMatch
+                    ) {
+                        val retryResponse = sendRequest(
+                            api,
+                            retryRequest
+                        )
+
+                        val retryStatus =
+                            retryResponse.statusCode().toInt()
+
+                        api.logging().logToOutput(
+                            "[BASELINE-REAUTH] Profile: " +
+                                    "${matchedProfile.displayName} | " +
+                                    "Credentials exact match: true | " +
+                                    "HTTP: $retryStatus"
+                        )
+
+                        if (retryStatus in 200..299) {
+                            cleanOriginalRequest = retryRequest
+                            originalResponse = retryResponse
+
+                            baselineLeakDetected =
+                                baselineLeakDetected ||
+                                        checkResponseForLeaks(
+                                            retryResponse.bodyToString(),
+                                            retryStatus
+                                        ) == ResponseCheckResult.INFO_LEAK
+
+                            api.logging().logToOutput(
+                                "[BASELINE-REAUTH] Baseline восстановлен. " +
+                                        "Обычный IDOR-анализ продолжится."
+                            )
+                        }
+                    } else {
+                        api.logging().logToOutput(
+                            "[BASELINE-REAUTH] Повтор пропущен: " +
+                                    "Scope или проверка credentials не пройдены."
+                        )
+                    }
+                } else {
+                    api.logging().logToOutput(
+                        "[BASELINE-REAUTH] Повтор пропущен: " +
+                                "исходный JWT не сопоставился " +
+                                "ровно с одним профилем."
+                    )
+                }
+            }
 
             val identityReadyProfiles =
                 originProfiles.count { profile ->
@@ -2867,7 +4051,7 @@ class MyExtension : BurpExtension {
             )
 
             if (ScannerConfig.crossAccountIdorEnabled) {
-                testCrossAccountAccess(
+                runCrossAccountCheck(
                     api = api,
                     tracked = tracked,
                     requestTemplate = cleanOriginalRequest
@@ -2931,11 +4115,28 @@ class MyExtension : BurpExtension {
                 return
             }
 
-            val mutations =
+            val generatedMutations =
                 generateMutatedRequests(
                     cleanOriginalRequest,
                     tracked
                 )
+
+            // Оставляем только те мутации, которые входят в Burp Scope.
+            val mutations =
+                generatedMutations.filter { (_, mutatedRequest) ->
+                    mutatedRequest.isInScope()
+                }
+
+            val skippedOutOfScope =
+                generatedMutations.size - mutations.size
+
+            if (skippedOutOfScope > 0) {
+                api.logging().logToOutput(
+                    "[SCOPE] Пропущено мутаций вне Scope: " +
+                            skippedOutOfScope +
+                            " | URL: ${tracked.url}"
+                )
+            }
 
             val totalMutations =
                 mutations.size
@@ -2967,6 +4168,20 @@ class MyExtension : BurpExtension {
 
             for ((index, pair) in mutations.withIndex()) {
                 val (mutationType, mutatedRequest) = pair
+
+                // Повторная проверка непосредственно перед отправкой.
+                if (!mutatedRequest.isInScope()) {
+                    api.logging().logToOutput(
+                        "[SCOPE] Мутация пропущена: " +
+                                "$mutationType | ${mutatedRequest.url()}"
+                    )
+
+                    dashboard.updateScanProgress(
+                        scanId,
+                        index + 1
+                    )
+                    continue
+                }
 
                 testedCount++
 
@@ -3191,6 +4406,13 @@ class MyExtension : BurpExtension {
         api: MontoyaApi,
         request: HttpRequest
     ) {
+        if (!request.isInScope()) {
+            api.logging().logToOutput(
+                "[SCOPE] Nuclei пропущен: URL вне Burp Scope"
+            )
+            return
+        }
+
         if (!ScannerConfig.isNucleiAvailable) {
             return
         }
@@ -3199,23 +4421,24 @@ class MyExtension : BurpExtension {
             requestOrigin(request.url())
                 ?: return
 
-        val normalizedPath =
-            runCatching {
-                java.net.URI(request.url()).path.orEmpty()
-            }.getOrDefault("unknown")
-                .replace(
-                    Regex("""/\d+(?=/|$)"""),
-                    "/{id}"
-                )
-                .let {
-                    ScannerConfig.uuidRegex.replace(
-                        it,
-                        "{uuid}"
-                    )
-                }
+        // Nuclei выполняет host-level проверку один раз на origin.
+        // IDOR по конкретным URL продолжает проверяться отдельным модулем.
+        val scanTarget = origin.trimEnd('/')
 
         val scanKey =
-            "$origin|$normalizedPath"
+            origin.trimEnd('/').lowercase()
+
+        // Проверяем паузу после неудачного или прерванного запуска.
+        val now = System.currentTimeMillis()
+        val retryAfter = nucleiRetryAfter[scanKey]
+
+        if (retryAfter != null) {
+            if (now < retryAfter) {
+                return
+            }
+
+            nucleiRetryAfter.remove(scanKey, retryAfter)
+        }
 
         if (!nucleiScanKeys.add(scanKey)) {
             return
@@ -3223,12 +4446,23 @@ class MyExtension : BurpExtension {
 
         try {
             nucleiExecutor.execute {
-                val tempFiles =
-                    mutableListOf<File>()
+                val tempFiles = mutableListOf<File>()
 
                 var completedSuccessfully = false
+                var timedOut = false
+                var childProcess: Process? = null
+
+                val startedAt = System.nanoTime()
 
                 try {
+                    if (!request.isInScope()) {
+                        api.logging().logToOutput(
+                            "[SCOPE] Nuclei отменён: Scope изменился " +
+                                    "до запуска: ${request.url()}"
+                        )
+                        return@execute
+                    }
+
                     val nucleiPath =
                         ScannerConfig.nucleiExecutablePath.ifBlank {
                             "/usr/bin/nuclei"
@@ -3254,65 +4488,90 @@ class MyExtension : BurpExtension {
 
                     val mapper = ObjectMapper()
 
-                    val headers = buildList {
-                        request.headerValue("Cookie")
-                            ?.takeIf { it.isNotBlank() }
-                            ?.let {
-                                add("Cookie: $it")
-                            }
-
-                        request.headerValue("Authorization")
-                            ?.takeIf { it.isNotBlank() }
-                            ?.let {
-                                add("Authorization: $it")
-                            }
-                    }
-
                     val configFile =
-                        if (headers.isNotEmpty()) {
-                            File.createTempFile(
-                                "autoscan_nuclei_config_",
-                                ".yaml"
-                            ).also { file ->
-                                restrictTempFilePermissions(file)
-                                tempFiles.add(file)
-
-                                file.writeText(
-                                    "header:\n" +
-                                            headers.joinToString("\n") { header ->
-                                                "  - ${mapper.writeValueAsString(header)}"
-                                            } +
-                                            "\n"
-                                )
-                            }
-                        } else {
-                            null
+                        File.createTempFile(
+                            "autoscan_nuclei_config_",
+                            ".yaml"
+                        ).also { file ->
+                            restrictTempFilePermissions(file)
+                            tempFiles.add(file)
+                            file.writeText("{}\n")
                         }
+
+                    val templatesRoot = File(
+                        System.getProperty("user.home"),
+                        "nuclei-templates"
+                    )
 
                     val command = mutableListOf(
                         nucleiPath,
                         "-u",
-                        request.url(),
+                        scanTarget,
                         "-jsonl",
-                        "-silent",
+                        "-dr",
                         "-duc",
                         "-no-interactsh",
+
+                        // Только HTTP.
+                        "-pt",
+                        "http",
+
+                        // Только нужные категории шаблонов.
+                        "-t",
+                        File(
+                            templatesRoot,
+                            "http/misconfiguration"
+                        ).absolutePath,
+
+                        "-t",
+                        File(
+                            templatesRoot,
+                            "http/exposures"
+                        ).absolutePath,
+
+                        "-tags",
+                        "misconfig,exposure",
+
+                        // Только реальные уровни серьёзности.
+                        "-severity",
+                        "info,low,medium,high,critical",
+
+                        // Быстрее завершаем медленные запросы.
                         "-timeout",
-                        "30",
+                        "3",
+                        "-retries",
+                        "0",
+
+                        // Умеренно увеличиваем производительность.
                         "-rl",
-                        "5",
+                        "50",
                         "-c",
-                        "5"
+                        "40",
+
+                        // Статистика.
+                        "-stats-json",
+                        "-si",
+                        "10"
                     )
 
-                    if (configFile != null) {
-                        command.add("-config")
-                        command.add(configFile.absolutePath)
-                    }
+                    command.add("-config")
+                    command.add(configFile.absolutePath)
 
                     api.logging().logToOutput(
-                        "[NUCLEI] Запуск: ${request.url()} | " +
-                                "Executable: $nucleiPath"
+                        "[NUCLEI] Host scan: $scanTarget | " +
+                                "Source request: ${request.url()} | " +
+                                "Rate limit: 50 req/s | " +
+                                "Concurrency: 40"
+                    )
+
+                    api.logging().logToOutput(
+                        "[NUCLEI-DIAG] Запуск ограниченного набора: " +
+                                "http/misconfiguration + http/exposures"
+                    )
+
+                    api.logging().logToOutput(
+                        "[NUCLEI-DIAG] Target: $scanTarget | " +
+                                "Arguments: ${command.size}"
                     )
 
                     val process = ProcessBuilder(command)
@@ -3320,45 +4579,148 @@ class MyExtension : BurpExtension {
                         .redirectError(errorFile)
                         .start()
 
+                    childProcess = process
+
                     val finished = process.waitFor(
-                        2,
+                        5,
                         TimeUnit.MINUTES
                     )
 
                     if (!finished) {
-                        process.destroyForcibly()
+                        timedOut = true
+
+                        process.destroy()
+
+                        if (!process.waitFor(2, TimeUnit.SECONDS)) {
+                            process.destroyForcibly()
+                            process.waitFor(2, TimeUnit.SECONDS)
+                        }
+
+                        nucleiRetryAfter[scanKey] =
+                            System.currentTimeMillis() +
+                                    TimeUnit.MINUTES.toMillis(5)
+
+                        // Читаем stderr: именно туда Nuclei пишет статистику.
+                        val stderrLines =
+                            runCatching {
+                                errorFile.readLines()
+                            }.getOrDefault(emptyList())
+
+                        // Статистика Nuclei хранится в JSONL в stderr.
+                        val statsLines = stderrLines.filter { line ->
+                            line.contains("\"requests\"") &&
+                                    line.contains("\"total\"")
+                        }
+
+                        val latestStats = statsLines.lastOrNull()
+
+                        val statsSummary =
+                            latestStats?.let { line ->
+                                runCatching {
+                                    val node = mapper.readTree(line)
+
+                                    "Duration=${node.path("duration").asText()} | " +
+                                            "Progress=${node.path("percent").asText()}% | " +
+                                            "Requests=${node.path("requests").asText()}/" +
+                                            "${node.path("total").asText()} | " +
+                                            "RPS=${node.path("rps").asText()} | " +
+                                            "Errors=${node.path("errors").asText()} | " +
+                                            "Matched=${node.path("matched").asText()}"
+                                }.getOrDefault("Не удалось разобрать статистику")
+                            } ?: "Статистика JSON не найдена"
+
+                        // Считаем только JSON-результаты, а не все строки stdout.
+                        val resultCount =
+                            runCatching {
+                                outputFile.useLines { lines ->
+                                    lines.count { line ->
+                                        runCatching {
+                                            val node = mapper.readTree(line)
+                                            node.isObject && node.has("info")
+                                        }.getOrDefault(false)
+                                    }
+                                }
+                            }.getOrDefault(0)
+
+                        // Последние строки stderr — вместо первых.
+                        val stderrTail =
+                            stderrLines.takeLast(12)
+                                .joinToString(" | ")
+
+                        val safeDiagnostic =
+                            stderrTail
+                                .replace(
+                                    Regex(
+                                        "(?i)(authorization\\s*[:=]\\s*)[^,;|]+"
+                                    ),
+                                    "$1[REDACTED]"
+                                )
+                                .replace(
+                                    Regex(
+                                        "(?i)(cookie\\s*[:=]\\s*)[^,;|]+"
+                                    ),
+                                    "$1[REDACTED]"
+                                )
+                                .replace(
+                                    Regex(
+                                        "(?i)Bearer\\s+[A-Za-z0-9._~+/-]+=*"
+                                    ),
+                                    "Bearer [REDACTED]"
+                                )
+                                .takeLast(2500)
 
                         api.logging().logToOutput(
-                            "[NUCLEI] Превышено время выполнения: " +
-                                    request.url()
+                            "[NUCLEI-DIAG] " +
+                                    "stderr bytes=${errorFile.length()} | " +
+                                    "output bytes=${outputFile.length()} | " +
+                                    "stats lines=${statsLines.size} | " +
+                                    "JSON findings=$resultCount"
                         )
-
-                        return@execute
-                    }
-
-                    val exitCode =
-                        process.exitValue()
-
-                    if (exitCode != 0) {
-                        val errorText =
-                            errorFile.readText()
-                                .trim()
-                                .take(500)
 
                         api.logging().logToOutput(
-                            "[NUCLEI] Ошибка выполнения. " +
-                                    "Exit code: $exitCode. " +
-                                    "Сообщение: ${
-                                        errorText.ifBlank {
-                                            "нет подробностей"
-                                        }
-                                    }"
+                            "[NUCLEI-DIAG] Latest stats: $statsSummary"
                         )
 
-                        return@execute
+                        api.logging().logToOutput(
+                            "[NUCLEI-DIAG] stderr tail: " +
+                                    safeDiagnostic.ifBlank {
+                                        "(пусто)"
+                                    }
+                        )
+
+                    } else {
+                        val exitCode = process.exitValue()
+
+                        if (exitCode != 0) {
+                            val errorText =
+                                errorFile.readText()
+                                    .trim()
+                                    .take(500)
+
+                            nucleiRetryAfter[scanKey] =
+                                System.currentTimeMillis() +
+                                        TimeUnit.MINUTES.toMillis(1)
+
+                            api.logging().logToOutput(
+                                "[NUCLEI] Ошибка выполнения. " +
+                                        "Exit code: $exitCode. " +
+                                        "Сообщение: ${
+                                            errorText.ifBlank {
+                                                "нет подробностей"
+                                            }
+                                        }"
+                            )
+
+                            return@execute
+                        }
                     }
+
+                    // Разбираем результаты, даже если процесс завершился
+                    // по таймауту: найденные до остановки совпадения сохраняются.
 
                     var findingsCount = 0
+                    var infoCount = 0
+                    var suppressedInfoCount = 0
 
                     outputFile.forEachLine { line ->
                         if (line.isBlank()) {
@@ -3366,11 +4728,8 @@ class MyExtension : BurpExtension {
                         }
 
                         try {
-                            val jsonNode =
-                                mapper.readTree(line)
-
-                            val info =
-                                jsonNode["info"]
+                            val jsonNode = mapper.readTree(line)
+                            val info = jsonNode["info"]
 
                             val severity =
                                 info?.get("severity")
@@ -3378,54 +4737,397 @@ class MyExtension : BurpExtension {
                                     ?.uppercase()
                                     ?: "UNKNOWN"
 
-                            if (
-                                severity != "INFO" &&
-                                severity != "UNKNOWN"
-                            ) {
-                                findingsCount++
+                            val name =
+                                info?.get("name")
+                                    ?.asText()
+                                    ?: "Unknown"
 
-                                val name =
-                                    info?.get("name")
-                                        ?.asText()
-                                        ?: "Unknown"
+                            val templateId =
+                                jsonNode["template-id"]
+                                    ?.asText()
+                                    ?: "unknown"
 
-                                api.logging().logToOutput(
-                                    "[NUCLEI] НАЙДЕНО: [$severity] $name"
-                                )
+                            val matchedAt =
+                                jsonNode["matched-at"]
+                                    ?.asText()
+                                    ?: request.url()
 
-                                dashboard.addFinding(
-                                    VulnerabilityFinding(
-                                        url = jsonNode["matched-at"]
-                                            ?.asText()
-                                            ?: request.url(),
-                                        type = "Nuclei",
-                                        severity = severity,
-                                        details = name,
-                                        request = request,
-                                        statusCode = jsonNode["status-code"]
-                                            ?.asInt()
-                                            ?: 0
+                            val matcherName =
+                                jsonNode["matcher-name"]
+                                    ?.asText()
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: "n/a"
+
+                            val metricsVerification =
+                                if (
+                                    templateId.equals(
+                                        "prometheus-metrics",
+                                        ignoreCase = true
                                     )
+                                ) {
+                                    verifyUnauthenticatedPrometheusMetrics(
+                                        api = api,
+                                        sourceRequest = request,
+                                        matchedAt = matchedAt
+                                    )
+                                } else {
+                                    null
+                                }
+
+                            metricsVerification?.let { verification ->
+                                api.logging().logToOutput(
+                                    "[NUCLEI] Prometheus anonymous check: " +
+                                            if (verification.confirmed) {
+                                                "CONFIRMED"
+                                            } else {
+                                                "NOT CONFIRMED"
+                                            }
                                 )
                             }
+
+                            val findingDetails =
+                                "$name\nTemplate: $templateId\nMatcher: $matcherName"
+
+                            when (severity) {
+                                "INFO" -> {
+                                    val matcherName =
+                                        jsonNode.path("matcher-name")
+                                            .asText("n/a")
+                                            .ifBlank { "n/a" }
+
+                                    val isHstsOverHttp =
+                                        templateId.equals(
+                                            "http-missing-security-headers",
+                                            ignoreCase = true
+                                        ) &&
+                                                matcherName.equals(
+                                                    "strict-transport-security",
+                                                    ignoreCase = true
+                                                ) &&
+                                                matchedAt.startsWith(
+                                                    "http://",
+                                                    ignoreCase = true
+                                                )
+
+                                    if (isHstsOverHttp) {
+                                        suppressedInfoCount++
+
+                                        api.logging().logToOutput(
+                                            "[NUCLEI] INFO пропущен: HSTS неприменим " +
+                                                    "к HTTP | URL: $matchedAt"
+                                        )
+
+                                        return@forEachLine
+                                    }
+
+                                    infoCount++
+
+                                    val rawResponse =
+                                        jsonNode.path("response").asText("")
+
+                                    val responseStatus =
+                                        Regex(
+                                            """(?im)^HTTP/\d(?:\.\d)?\s+(\d{3})\b"""
+                                        )
+                                            .find(rawResponse)
+                                            ?.groupValues
+                                            ?.getOrNull(1)
+                                            ?.toIntOrNull()
+
+                                    val responseCode =
+                                        jsonNode.path("status_code")
+                                            .asInt(0)
+                                            .takeIf { it in 100..599 }
+                                            ?: jsonNode.path("status-code")
+                                                .asInt(0)
+                                                .takeIf { it in 100..599 }
+                                            ?: responseStatus
+                                                ?.takeIf { it in 100..599 }
+                                            ?: 0
+
+                                    val responseStatusLabel =
+                                        responseCode
+                                            .takeIf { it in 100..599 }
+                                            ?.toString()
+                                            ?: "unknown"
+
+                                    val extractedResults =
+                                        jsonNode.path("extracted-results")
+                                            .takeIf { it.isArray }
+                                            ?.map { it.asText() }
+                                            ?.filter { it.isNotBlank() }
+                                            .orEmpty()
+
+                                    val curlCommand =
+                                        jsonNode.path("curl-command")
+                                            .asText("")
+                                            .take(2000)
+
+                                    val details = buildString {
+                                        appendLine("Scanner: Nuclei")
+                                        appendLine("Category: Informational")
+                                        appendLine("Name: $name")
+                                        appendLine("Template: $templateId")
+                                        appendLine("Matcher: $matcherName")
+                                        appendLine("Matched URL: $matchedAt")
+                                        appendLine("HTTP status: $responseStatusLabel")
+
+                                        if (extractedResults.isNotEmpty()) {
+                                            appendLine()
+                                            appendLine("Extracted results:")
+
+                                            extractedResults.take(10).forEach {
+                                                appendLine("- ${it.take(500)}")
+                                            }
+                                        }
+
+                                        if (curlCommand.isNotBlank()) {
+                                            appendLine()
+                                            appendLine("Reproduction command:")
+                                            appendLine(curlCommand)
+                                        }
+
+                                        appendLine()
+                                        appendLine(
+                                            "Информационный результат Nuclei. " +
+                                                    "Сам по себе не подтверждает уязвимость."
+                                        )
+                                    }.trimEnd()
+
+                                    dashboard.addFinding(
+                                        VulnerabilityFinding(
+                                            url = matchedAt,
+                                            type = "Nuclei Info",
+                                            severity = "Info",
+                                            details = details,
+                                            request = request,
+                                            statusCode = responseCode
+                                        )
+                                    )
+
+                                    api.logging().logToOutput(
+                                        "[NUCLEI] INFO обработан: $name | " +
+                                                "Template: $templateId | " +
+                                                "Matcher: $matcherName | URL: $matchedAt"
+                                    )
+                                }
+
+                                "UNKNOWN" -> {
+                                    api.logging().logToOutput(
+                                        "[NUCLEI] Неизвестный severity: " +
+                                                "$templateId"
+                                    )
+                                }
+
+                                "LOW", "MEDIUM", "HIGH", "CRITICAL" -> {
+                                    findingsCount++
+
+                                    val matcherName =
+                                        jsonNode.path("matcher-name")
+                                            .asText("")
+                                            .ifBlank { "n/a" }
+
+                                    val extractedResults =
+                                        jsonNode.path("extracted-results")
+                                            .takeIf { it.isArray }
+                                            ?.map { it.asText() }
+                                            ?.filter { it.isNotBlank() }
+                                            .orEmpty()
+
+                                    val curlCommand =
+                                        jsonNode.path("curl-command")
+                                            .asText("")
+                                            .take(2000)
+
+                                    val rawResponse =
+                                        jsonNode.path("response").asText("")
+
+                                    val responseStatus =
+                                        Regex(
+                                            """(?im)^HTTP/\d(?:\.\d)?\s+(\d{3})\b"""
+                                        )
+                                            .find(rawResponse)
+                                            ?.groupValues
+                                            ?.getOrNull(1)
+                                            ?.toIntOrNull()
+
+                                    val responseCode =
+                                        jsonNode.path("status_code")
+                                            .asInt(0)
+                                            .takeIf { it in 100..599 }
+                                            ?: jsonNode.path("status-code")
+                                                .asInt(0)
+                                                .takeIf { it in 100..599 }
+                                            ?: responseStatus
+                                                ?.takeIf { it in 100..599 }
+                                            ?: 0
+
+                                    val details = buildString {
+                                        appendLine("Scanner: Nuclei")
+                                        appendLine("Severity: $severity")
+                                        appendLine("Name: $name")
+                                        appendLine("Template: $templateId")
+                                        appendLine("Matcher: $matcherName")
+                                        appendLine("Matched URL: $matchedAt")
+                                        val responseStatusLabel =
+                                            responseCode
+                                                .takeIf { it in 100..599 }
+                                                ?.toString()
+                                                ?: "unknown"
+
+                                        appendLine("HTTP status: $responseStatusLabel")
+
+                                        if (extractedResults.isNotEmpty()) {
+                                            appendLine()
+                                            appendLine("Extracted results:")
+
+                                            extractedResults.take(10).forEach {
+                                                appendLine("- ${it.take(500)}")
+                                            }
+                                        }
+
+                                        if (curlCommand.isNotBlank()) {
+                                            appendLine()
+                                            appendLine("Reproduction command:")
+                                            appendLine(curlCommand)
+                                        }
+
+                                        appendLine()
+                                        appendLine(
+                                            "Finding получен внешним Nuclei-шаблоном. " +
+                                                    "Перед устранением проверьте доступность " +
+                                                    "ресурса и необходимость его публичной экспозиции."
+                                        )
+                                    }.trimEnd()
+
+                                    api.logging().logToOutput(
+                                        "[NUCLEI] НАЙДЕНО: [$severity] $name | " +
+                                                "Template: $templateId | " +
+                                                "Matcher: $matcherName | " +
+                                                "URL: $matchedAt"
+                                    )
+
+                                    val isConfirmedPrometheus =
+                                        templateId.equals("prometheus-metrics", ignoreCase = true) &&
+                                                severity == "MEDIUM" &&
+                                                metricsVerification?.confirmed == true
+
+                                    if (isConfirmedPrometheus) {
+                                        publishNucleiPrometheusIssue(
+                                            api = api,
+                                            matchedAt = matchedAt,
+                                            verification = metricsVerification
+                                        )
+
+                                        api.logging().logToOutput(
+                                            "[NUCLEI] Подтверждённый Prometheus исключён из Dashboard: $matchedAt"
+                                        )
+                                    } else {
+                                        val enrichedDetails =
+                                            if (metricsVerification?.confirmed == true) {
+                                                "$details\n\n${metricsVerification.details}"
+                                            } else {
+                                                details
+                                            }
+
+                                        dashboard.addFinding(
+                                            VulnerabilityFinding(
+                                                url = matchedAt,
+                                                type = "Nuclei",
+                                                severity = severity,
+                                                details = enrichedDetails,
+                                                request = request,
+                                                statusCode = responseCode
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
                         } catch (_: Exception) {
                             // Неподходящая строка JSONL.
                         }
                     }
 
-                    completedSuccessfully = true
+                    val finalStats =
+                        runCatching {
+                            errorFile.readLines()
+                                .lastOrNull { line ->
+                                    line.contains("\"requests\"") &&
+                                            line.contains("\"total\"")
+                                }
+                        }.getOrNull()
 
-                    api.logging().logToOutput(
-                        "[NUCLEI] Завершено: ${request.url()} | " +
-                                "Найдено: $findingsCount | Exit code: 0"
-                    )
+                    val statsSummary =
+                        finalStats?.let { line ->
+                            runCatching {
+                                val stats = mapper.readTree(line)
+
+                                // При штатном завершении процесса прогресс всегда 100%.
+                                val progress =
+                                    if (timedOut) {
+                                        stats.path("percent").asText("0")
+                                    } else {
+                                        "100"
+                                    }
+
+                                "Requests=${stats.path("requests").asText()}/" +
+                                        "${stats.path("total").asText()} | " +
+                                        "RPS=${stats.path("rps").asText()} | " +
+                                        "Errors=${stats.path("errors").asText()} | " +
+                                        "Matched=${stats.path("matched").asText()} | " +
+                                        "Progress=$progress%"
+                            }.getOrDefault(
+                                if (timedOut) {
+                                    "Статистика недоступна"
+                                } else {
+                                    "Progress=100% | Статистика недоступна"
+                                }
+                            )
+                        } ?: if (timedOut) {
+                            "Статистика недоступна"
+                        } else {
+                            "Progress=100% | Статистика недоступна"
+                        }
+
+                    if (timedOut) {
+                        // Частичные результаты уже обработаны и добавлены в Dashboard.
+                        // Не снимаем паузу повторного запуска после таймаута.
+                        api.logging().logToOutput(
+                            "[NUCLEI] Таймаут: $scanTarget | " +
+                                    "Частичные результаты сохранены | " +
+                                    "Уязвимости: $findingsCount | " +
+                                    "INFO в Dashboard: $infoCount | " +
+                                    "INFO пропущено: $suppressedInfoCount | " +
+                                    statsSummary
+                        )
+                    } else {
+                        // Успех фиксируем только после штатного завершения с Exit code 0.
+                        completedSuccessfully = true
+                        nucleiRetryAfter.remove(scanKey)
+
+                        api.logging().logToOutput(
+                            "[NUCLEI] Завершено: $scanTarget | " +
+                                    "Уязвимости: $findingsCount | " +
+                                    "INFO совпадений обработано: $infoCount | " +
+                                    "INFO пропущено: $suppressedInfoCount | " +
+                                    statsSummary +
+                                    " | Exit code: 0"
+                        )
+                    }
 
                 } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
 
+                    nucleiRetryAfter[scanKey] =
+                        System.currentTimeMillis() +
+                                TimeUnit.MINUTES.toMillis(1)
+
                     api.logging().logToOutput(
-                        "[NUCLEI] Выполнение прервано: ${e.message}"
+                        "[NUCLEI] Выполнение прервано: " +
+                                "${e.message}"
                     )
+
                 } catch (e: IOException) {
                     ScannerConfig.isNucleiAvailable = false
                     dashboard.updateNucleiStatus(false)
@@ -3438,12 +5140,35 @@ class MyExtension : BurpExtension {
                                     ScannerConfig.nucleiExecutablePath
                         )
                     }
+
                 } catch (e: Exception) {
+                    nucleiRetryAfter[scanKey] =
+                        System.currentTimeMillis() +
+                                TimeUnit.MINUTES.toMillis(1)
+
                     api.logging().logToOutput(
                         "[NUCLEI] Ошибка: " +
                                 (e.message ?: e.javaClass.simpleName)
                     )
+
                 } finally {
+                    // Не оставляем работающий дочерний процесс.
+                    childProcess?.let { process ->
+                        if (process.isAlive) {
+                            process.destroy()
+
+                            val stopped = try {
+                                process.waitFor(2, TimeUnit.SECONDS)
+                            } catch (_: InterruptedException) {
+                                false
+                            }
+
+                            if (!stopped) {
+                                process.destroyForcibly()
+                            }
+                        }
+                    }
+
                     tempFiles.forEach { file ->
                         runCatching {
                             file.delete()
@@ -3455,8 +5180,13 @@ class MyExtension : BurpExtension {
                     }
                 }
             }
+
         } catch (_: RejectedExecutionException) {
             nucleiScanKeys.remove(scanKey)
+
+            nucleiRetryAfter[scanKey] =
+                System.currentTimeMillis() +
+                        TimeUnit.SECONDS.toMillis(30)
 
             api.logging().logToOutput(
                 "[NUCLEI] Очередь заполнена. Проверка пропущена: " +

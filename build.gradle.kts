@@ -1,18 +1,24 @@
 plugins {
-    kotlin("jvm") version "2.4.20" // version kotlin
-    id("com.gradleup.shadow") version "9.6.1" // fat jar plugin
+    kotlin("jvm") version "2.4.20"
+    id("com.gradleup.shadow") version "9.6.1"
 }
 
 group = "com.example"
 version = "0.1.0"
 
 repositories {
-    mavenCentral() // repo library
+    mavenCentral()
 }
 
 dependencies {
-    implementation("net.portswigger.burp.extensions:montoya-api:2025.3")
-    implementation("com.fasterxml.jackson.core:jackson-databind:2.17.2")
+    // Burp provides Montoya API at runtime.
+    compileOnly("net.portswigger.burp.extensions:montoya-api:2025.3")
+
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.21.10")
+
+    testImplementation("org.junit.jupiter:junit-jupiter-api:6.0.3")
+    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:6.0.3")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.0.3")
 }
 
 java {
@@ -21,13 +27,16 @@ java {
     }
 }
 
-tasks.named("shadowJar") { // settings plugins
-    this as AbstractArchiveTask
-    archiveBaseName.set("burp-plugin") // Filename
-    archiveClassifier.set("") // Without "-all"
-    archiveVersion.set("") // Without version in filename
+tasks.test {
+    useJUnitPlatform()
 }
 
+tasks.shadowJar {
+    archiveBaseName.set("burp-plugin")
+    archiveClassifier.set("")
+    archiveVersion.set("")
 
-
-
+    // No package relocation is configured, so Kotlin metadata remapping is unnecessary.
+    @Suppress("DEPRECATION")
+    enableKotlinModuleRemapping = false
+}

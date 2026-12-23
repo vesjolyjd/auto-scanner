@@ -1,42 +1,63 @@
-.gradle
-build/
-!gradle/wrapper/gradle-wrapper.jar
-!**/src/main/**/build/
-!**/src/test/**/build/
+# Gradle
+.gradle/
+**/build/
 
-### IntelliJ IDEA ###
-.idea
-*.iws
+# Keep the Gradle wrapper JAR tracked
+!gradle/wrapper/gradle-wrapper.jar
+
+# Kotlin compiler / daemon
+.kotlin/
+
+# IntelliJ IDEA
+.idea/
 *.iml
+*.iws
 *.ipr
 out/
-!**/src/main/**/out/
-!**/src/test/**/out/
 
-### Kotlin ###
-.kotlin
-
-### Eclipse ###
-.apt_generated
+# Eclipse
 .classpath
-.factorypath
 .project
-.settings
+.settings/
+.factorypath
+.apt_generated/
+.sts4-cache/
 .springBeans
-.sts4-cache
 bin/
-!**/src/main/**/bin/
-!**/src/test/**/bin/
 
-### NetBeans ###
-/nbproject/private/
-/nbbuild/
-/dist/
-/nbdist/
-/.nb-gradle/
-
-### VS Code ###
+# VS Code
 .vscode/
 
-### Mac OS ###
+# Operating systems
 .DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs, temporary files and JVM dumps
+*.log
+logs/
+*.tmp
+*.temp
+tmp/
+hs_err_pid*
+replay_pid*
+*.hprof
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+local.properties
+secrets/
+*.jks
+*.keystore
+*.p12
+*.pfx
+
+# Scanner output and exported audit data
+scan-results/
+scanner-output/
+exports/
+full_audit_log.json
